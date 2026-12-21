@@ -24,7 +24,7 @@ from unixdrop.http_transfer import post_file
 from unixdrop.vault import (
     build_manifest,
     file_sha256,
-    normalize_vault_relative_path,
+    remote_manifest_entries,
     should_skip_relative,
     vault_path,
     write_bytes_atomic,
@@ -132,8 +132,11 @@ def _ensure_deskflow_running(process: subprocess.Popen[str] | None) -> subproces
     if return_code is None:
         return process
     if return_code == 0:
-        _DESKFLOW_SUPERVISION_DISABLED = True
-        print("Deskflow launcher exited cleanly; assuming Deskflow is already managed externally")
+        _DESKFLOW_RETRY_AFTER = time.monotonic() + DESKFLOW_RETRY_SECONDS
+        print(
+            "Deskflow launcher exited cleanly; "
+            f"checking again in {DESKFLOW_RETRY_SECONDS}s"
+        )
         return None
     _DESKFLOW_RETRY_AFTER = time.monotonic() + DESKFLOW_RETRY_SECONDS
     print(
@@ -428,17 +431,10 @@ def _sync_obsidian_vault(state: dict) -> None:
         for entry in build_manifest(CONFIG.obsidian_vault_dir, CONFIG)
     }
     remote_manifest = _fetch_json("/api/vault/manifest")
-    remote_entries = {}
-    for entry in remote_manifest.get("files", []):
-        if not isinstance(entry, dict) or "path" not in entry:
-            continue
-        try:
-            relative_path = normalize_vault_relative_path(str(entry["path"]))
-        except ValueError:
-            continue
-        if should_skip_relative(relative_path, CONFIG):
-            continue
-        remote_entries[relative_path] = entry
+    remote_entries = {
+        entry["path"]: entry
+        for entry in remote_manifest_entries(remote_manifest, CONFIG)
+    }
     known = state.setdefault("vault", {})
 
     all_paths = sorted(set(local_entries) | set(remote_entries))

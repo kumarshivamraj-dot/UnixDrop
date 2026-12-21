@@ -46,6 +46,7 @@ def _log(level: str, message: str) -> None:
 def _ensure_dirs() -> None:
     CONFIG.inbox_dir.mkdir(parents=True, exist_ok=True)
     CONFIG.link_log_path.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.state_dir.mkdir(parents=True, exist_ok=True)
     if CONFIG.obsidian_enabled:
         CONFIG.obsidian_vault_dir.mkdir(parents=True, exist_ok=True)
 
@@ -243,8 +244,8 @@ def _copy_request_body_to_temp(
     *,
     max_bytes: int,
 ) -> tuple[int, str | None]:
-    if content_length <= 0:
-        return 0, "missing request body"
+    if content_length < 0:
+        return 0, "invalid content length"
     if content_length > max_bytes:
         return 0, "request body exceeds limit"
 
@@ -318,8 +319,16 @@ def _start_deskflow_process() -> subprocess.Popen[str] | None:
         _log("warn", f"deskflow integration enabled but script not executable: {script}")
         return None
     try:
-        proc = subprocess.Popen([str(script)])
-        _log("info", f"deskflow start requested via unixdrop receiver: {script} (pid={proc.pid})")
+        log_path = CONFIG.state_dir / f"deskflow-{CONFIG.deskflow_role}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = log_path.open("a", encoding="utf-8")
+        try:
+            log_handle.write(f"\n[{datetime.now().isoformat(timespec='seconds')}] $ {script}\n")
+            log_handle.flush()
+            proc = subprocess.Popen([str(script)], stdout=log_handle, stderr=subprocess.STDOUT)
+        finally:
+            log_handle.close()
+        _log("info", f"deskflow start requested via unixdrop receiver: {script} (pid={proc.pid}; log={log_path})")
         return proc
     except Exception as exc:
         _log("error", f"failed to start deskflow from receiver: {exc}")
@@ -345,8 +354,8 @@ def _ensure_deskflow_running() -> None:
             return
         if return_code == 0:
             DESKFLOW_PROCESS = None
-            DESKFLOW_SUPERVISION_DISABLED = True
-            _log("info", "deskflow launcher exited cleanly; assuming Deskflow is already managed externally")
+            DESKFLOW_RETRY_AFTER = time.monotonic() + DESKFLOW_RETRY_SECONDS
+            _log("info", f"deskflow launcher exited cleanly; checking again in {DESKFLOW_RETRY_SECONDS}s")
             return
         _log("warn", f"deskflow process exited with code {return_code}, restarting")
         DESKFLOW_PROCESS = None

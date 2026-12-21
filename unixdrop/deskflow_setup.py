@@ -33,6 +33,15 @@ def _quote(value: str | Path) -> str:
     return shlex.quote(str(value))
 
 
+def _systemd_quote(value: str | Path) -> str:
+    text = str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{text}"'
+
+
+def _systemd_unit_path(value: str | Path) -> str:
+    return str(value).replace("%", "%%")
+
+
 def _hostname() -> str:
     return socket.gethostname() or "unixdrop"
 
@@ -76,7 +85,7 @@ section: links
 end
 
 section: options
-    relativeMouseMoves = true
+    relativeMouseMoves = false
 end
 """,
         encoding="utf-8",
@@ -126,7 +135,10 @@ def _write_client_settings(path: Path, client_name: str) -> None:
 def _install_linux_autostart(role: str, start_script: Path) -> None:
     service_dir = Path.home() / ".config" / "systemd" / "user"
     service_file = service_dir / f"deskflow-{role}.service"
+    log_dir = Path.home() / ".local" / "state" / "unixdrop"
+    log_file = log_dir / f"deskflow-{role}.log"
     service_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
     service_file.write_text(
         f"""[Unit]
 Description=Deskflow {role}
@@ -135,9 +147,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart={start_script}
+ExecStart={_systemd_quote(start_script)}
 Restart=always
 RestartSec=2
+StandardOutput=append:{_systemd_unit_path(log_file)}
+StandardError=append:{_systemd_unit_path(log_file)}
 
 [Install]
 WantedBy=default.target
@@ -212,7 +226,7 @@ set -euo pipefail
 if command -v lsof >/dev/null 2>&1; then
   existing_listener="$(lsof -nP -iTCP:24800 -sTCP:LISTEN 2>/dev/null || true)"
   if [[ -n "${{existing_listener}}" ]]; then
-    if printf '%s\n' "${{existing_listener}}" | grep -Eiq 'deskflow|barrier|synergy'; then
+    if printf '%s\n' "${{existing_listener}}" | awk 'NR > 1 {{print $1}}' | grep -Eiq '^(deskflow|barrier|synergy)'; then
       echo "Deskflow server already listening on TCP 24800; skipping duplicate start."
       exit 0
     fi

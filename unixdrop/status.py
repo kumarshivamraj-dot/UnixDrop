@@ -12,7 +12,7 @@ from urllib import request
 from urllib.error import URLError
 
 from unixdrop.config import AppConfig, DEFAULT_CONFIG_PATH, ENV_CONFIG_PATH, load_config
-from unixdrop.vault import build_manifest
+from unixdrop.vault import build_manifest, remote_manifest_entries
 
 
 def _state_file(config: AppConfig | None = None) -> Path:
@@ -47,6 +47,31 @@ def _fetch_json(cfg: AppConfig, path: str) -> dict:
     )
     with request.urlopen(req, timeout=cfg.request_timeout_seconds) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _local_receiver_health_url(cfg: AppConfig) -> str:
+    host = str(cfg.listen_host or "127.0.0.1").strip()
+    if host in {"0.0.0.0", ""}:
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{cfg.port}/health"
+
+
+def _check_local_receiver_runtime(cfg: AppConfig) -> tuple[bool, str]:
+    url = _local_receiver_health_url(cfg)
+    try:
+        with request.urlopen(url, timeout=min(cfg.request_timeout_seconds, 2)) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        return False, f"local receiver unreachable at {url}: {exc}"
+    if not isinstance(payload, dict):
+        return False, f"local receiver at {url} returned JSON {type(payload).__name__}, expected object"
+    if payload.get("ok"):
+        return True, f"local receiver reachable at {url}"
+    return False, f"local receiver at {url} returned unexpected payload"
 
 
 def _check_health(cfg: AppConfig) -> tuple[bool, dict, str, float | None]:
@@ -84,7 +109,7 @@ def _format_age(timestamp: float | None) -> str:
     return f"{seconds // 86400}d ago"
 
 
-def _check_local_node_service() -> tuple[bool, str]:
+def _check_local_node_service(cfg: AppConfig) -> tuple[bool, str]:
     if sys.platform == "darwin":
         try:
             result = subprocess.run(
@@ -94,12 +119,26 @@ def _check_local_node_service() -> tuple[bool, str]:
                 check=False,
             )
         except FileNotFoundError:
-            return False, "launchctl not found"
-        return result.returncode == 0, "launchd com.unixdrop.agent"
+            runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+            if runtime_ok:
+                return True, f"{runtime_detail}; launchctl not found"
+            return False, f"launchctl not found; {runtime_detail}"
+        if result.returncode == 0:
+            runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+            if runtime_ok:
+                return True, f"launchd com.unixdrop.agent; {runtime_detail}"
+            return False, f"launchd com.unixdrop.agent loaded; {runtime_detail}"
+        runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+        if runtime_ok:
+            return True, f"{runtime_detail}; launchd com.unixdrop.agent not loaded"
+        return False, f"launchd com.unixdrop.agent not loaded; {runtime_detail}"
 
     if sys.platform.startswith("linux"):
         if not shutil.which("systemctl"):
-            return False, "systemctl not found"
+            runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+            if runtime_ok:
+                return True, f"{runtime_detail}; systemctl not found"
+            return False, f"systemctl not found; {runtime_detail}"
         result = subprocess.run(
             ["systemctl", "--user", "is-active", "unixdrop-receiver.service"],
             capture_output=True,
@@ -108,9 +147,20 @@ def _check_local_node_service() -> tuple[bool, str]:
         )
         active = result.stdout.strip() == "active"
         detail = result.stdout.strip() or result.stderr.strip() or "inactive"
-        return active, f"systemd unixdrop-receiver.service: {detail}"
+        if active:
+            runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+            if runtime_ok:
+                return True, f"systemd unixdrop-receiver.service: {detail}; {runtime_detail}"
+            return False, f"systemd unixdrop-receiver.service: {detail}; {runtime_detail}"
+        runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+        if runtime_ok:
+            return True, f"{runtime_detail}; systemd unixdrop-receiver.service: {detail}"
+        return False, f"systemd unixdrop-receiver.service: {detail}; {runtime_detail}"
 
-    return False, f"unsupported platform: {sys.platform}"
+    runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+    if runtime_ok:
+        return True, f"{runtime_detail}; unsupported service manager platform: {sys.platform}"
+    return False, f"unsupported platform: {sys.platform}; {runtime_detail}"
 
 
 def _pending_drop_files(cfg: AppConfig) -> int:
@@ -132,7 +182,13 @@ def _vault_status(cfg: AppConfig, state: dict, state_file: Path) -> list[str]:
             f"vault drift: unknown ({exc})",
         ]
 
-    remote_entries = {entry["path"]: entry for entry in remote_manifest.get("files", [])}
+    try:
+        remote_entries = {entry["path"]: entry for entry in remote_manifest_entries(remote_manifest, cfg)}
+    except ValueError as exc:
+        return [
+            "obsidian sync enabled: true",
+            f"vault drift: unknown ({exc})",
+        ]
     only_local = sorted(set(local_entries) - set(remote_entries))
     only_remote = sorted(set(remote_entries) - set(local_entries))
     mismatched = sorted(
@@ -166,7 +222,7 @@ def status_lines(config: AppConfig | None = None, config_path: Path | None = Non
     state_file = _state_file(cfg)
     state = _read_state(state_file)
     receiver_ok, health_payload, detail, latency_ms = _check_health(cfg)
-    service_ok, service_detail = _check_local_node_service()
+    service_ok, service_detail = _check_local_node_service(cfg)
 
     lines = ["Deskbridge status"]
     lines.append(f"config file: {_config_display_path(config_path)}")

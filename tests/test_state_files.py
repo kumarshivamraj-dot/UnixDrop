@@ -54,7 +54,7 @@ class StateFileTests(unittest.TestCase):
         mac_agent._save_state(state)
         self.assertEqual(json.loads(mac_agent.STATE_FILE.read_text(encoding="utf-8"))["last_upload_result"], "ok")
 
-    def test_mac_agent_stops_retrying_after_clean_deskflow_launcher_exit(self) -> None:
+    def test_mac_agent_retries_after_clean_deskflow_launcher_exit(self) -> None:
         mac_agent = importlib.import_module("unixdrop.mac_agent")
         mac_agent = importlib.reload(mac_agent)
         process = mock.Mock()
@@ -66,11 +66,13 @@ class StateFileTests(unittest.TestCase):
             mock.patch.object(mac_agent, "deskflow_start_script", return_value=Path("/tmp/start-deskflow-client.sh")),
             mock.patch.object(mac_agent, "_start_deskflow_process") as start_mock,
             mock.patch("builtins.print"),
+            mock.patch.object(mac_agent.time, "monotonic", return_value=100.0),
         ):
             self.assertIsNone(mac_agent._ensure_deskflow_running(process))
             self.assertIsNone(mac_agent._ensure_deskflow_running(None))
 
-        self.assertTrue(mac_agent._DESKFLOW_SUPERVISION_DISABLED)
+        self.assertFalse(mac_agent._DESKFLOW_SUPERVISION_DISABLED)
+        self.assertEqual(mac_agent._DESKFLOW_RETRY_AFTER, 100.0 + mac_agent.DESKFLOW_RETRY_SECONDS)
         start_mock.assert_not_called()
 
     def test_mac_agent_does_not_push_health_probe_clipboard_text(self) -> None:
@@ -178,6 +180,24 @@ class StateFileTests(unittest.TestCase):
         fetch_bytes_mock.assert_not_called()
         post_mock.assert_not_called()
         self.assertFalse((self.root / "outside.md").exists())
+        self.assertEqual(state.get("vault"), {})
+
+    def test_mac_agent_skips_incomplete_remote_vault_manifest_entry(self) -> None:
+        mac_agent = importlib.import_module("unixdrop.mac_agent")
+        mac_agent = importlib.reload(mac_agent)
+        mac_agent.CONFIG.obsidian_enabled = True
+        mac_agent.CONFIG.obsidian_vault_dir = self.root / "vault"
+        state = {}
+
+        with (
+            mock.patch.object(mac_agent, "_fetch_json", return_value={"files": [{"path": "note.md"}]}),
+            mock.patch.object(mac_agent, "_fetch_bytes") as fetch_bytes_mock,
+            mock.patch.object(mac_agent, "_post_vault_file") as post_mock,
+        ):
+            mac_agent._sync_obsidian_vault(state)
+
+        fetch_bytes_mock.assert_not_called()
+        post_mock.assert_not_called()
         self.assertEqual(state.get("vault"), {})
 
 

@@ -68,7 +68,32 @@ def _format_latency(latency_ms: float) -> str:
     return f"{latency_ms:.0f} ms"
 
 
-def _check_launchd() -> tuple[bool, str]:
+def _local_receiver_health_url(cfg: AppConfig) -> str:
+    host = str(cfg.listen_host or "127.0.0.1").strip()
+    if host in {"0.0.0.0", ""}:
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{cfg.port}/health"
+
+
+def _check_local_receiver_runtime(cfg: AppConfig) -> tuple[bool, str]:
+    url = _local_receiver_health_url(cfg)
+    try:
+        with request.urlopen(url, timeout=min(cfg.request_timeout_seconds, 2)) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        return False, f"local receiver unreachable at {url}: {exc}"
+    if not isinstance(payload, dict):
+        return False, f"local receiver at {url} returned JSON {type(payload).__name__}, expected object"
+    if payload.get("ok"):
+        return True, f"local receiver reachable at {url}"
+    return False, f"local receiver at {url} returned unexpected payload"
+
+
+def _check_launchd(cfg: AppConfig) -> tuple[bool, str]:
     try:
         result = subprocess.run(
             ["launchctl", "list", "com.unixdrop.agent"],
@@ -78,10 +103,18 @@ def _check_launchd() -> tuple[bool, str]:
         )
     except FileNotFoundError:
         return True, "not available on this machine"
-    return result.returncode == 0, "loaded" if result.returncode == 0 else "not loaded"
+    if result.returncode == 0:
+        runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+        if runtime_ok:
+            return True, f"loaded; {runtime_detail}"
+        return False, f"loaded; {runtime_detail}"
+    runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+    if runtime_ok:
+        return True, f"not loaded; {runtime_detail}"
+    return False, f"not loaded; {runtime_detail}"
 
 
-def _check_systemd_local() -> tuple[bool, str]:
+def _check_systemd_local(cfg: AppConfig) -> tuple[bool, str]:
     if not shutil.which("systemctl"):
         return True, "not available on this machine"
     result = subprocess.run(
@@ -92,9 +125,15 @@ def _check_systemd_local() -> tuple[bool, str]:
     )
     active = result.stdout.strip() == "active"
     if active:
-        return True, "active"
+        runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+        if runtime_ok:
+            return True, f"active; {runtime_detail}"
+        return False, f"active; {runtime_detail}"
     message = result.stdout.strip() or result.stderr.strip() or "inactive"
-    return False, message
+    runtime_ok, runtime_detail = _check_local_receiver_runtime(cfg)
+    if runtime_ok:
+        return True, f"{message}; {runtime_detail}"
+    return False, f"{message}; {runtime_detail}"
 
 
 def _check_browser_script() -> tuple[bool, str]:
@@ -226,10 +265,10 @@ def health_checks(config: AppConfig | None = None, config_path: Path | None = No
     drop_exists = Path(cfg.drop_dir).exists()
     checks.append(_result("drop folder exists", drop_exists, str(cfg.drop_dir)))
 
-    launchd_ok, launchd_detail = _check_launchd()
+    launchd_ok, launchd_detail = _check_launchd(cfg)
     checks.append(_result("launchd node service status", launchd_ok, launchd_detail))
 
-    systemd_ok, systemd_detail = _check_systemd_local()
+    systemd_ok, systemd_detail = _check_systemd_local(cfg)
     checks.append(_result("systemd --user node service status", systemd_ok, systemd_detail))
 
     return checks

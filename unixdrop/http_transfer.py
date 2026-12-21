@@ -55,6 +55,18 @@ def post_file(
             raise HTTPError(url, response.status, response.reason, None, io.BytesIO(body))
         if not 200 <= response.status < 300:
             raise HTTPError(url, response.status, response.reason, None, io.BytesIO(body))
-        return json.loads(body.decode("utf-8"))
+        if not body:
+            raise ValueError(f"receiver returned empty success response ({response.status} {response.reason})")
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            preview = body[:200].decode("utf-8", errors="replace").strip()
+            detail = f": {preview}" if preview else ""
+            raise ValueError(
+                f"receiver returned non-JSON success response ({response.status} {response.reason}){detail}"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ValueError(f"receiver returned JSON {type(payload).__name__}, expected object")
+        return payload
     finally:
         conn.close()

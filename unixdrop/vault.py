@@ -120,6 +120,36 @@ def should_skip_relative(relative_path: str, config: AppConfig) -> bool:
     return False
 
 
+def remote_manifest_entries(payload: object, config: AppConfig) -> list[dict]:
+    if not isinstance(payload, dict):
+        raise ValueError(f"vault manifest JSON {type(payload).__name__}, expected object")
+    files = payload.get("files", [])
+    if not isinstance(files, list):
+        raise ValueError("vault manifest files must be a list")
+
+    entries: list[dict] = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            relative_path = normalize_vault_relative_path(str(entry["path"]))
+            sha256 = str(entry["sha256"]).strip()
+            size = int(entry.get("size", 0))
+            mtime = float(entry.get("mtime", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not sha256 or should_skip_relative(relative_path, config):
+            continue
+
+        normalized = dict(entry)
+        normalized["path"] = relative_path
+        normalized["sha256"] = sha256
+        normalized["size"] = size
+        normalized["mtime"] = mtime
+        entries.append(normalized)
+    return entries
+
+
 def build_manifest(vault_dir: Path, config: AppConfig) -> list[VaultEntry]:
     entries: list[VaultEntry] = []
     if not vault_dir.exists():

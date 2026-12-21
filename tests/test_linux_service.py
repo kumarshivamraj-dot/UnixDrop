@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import tempfile
@@ -76,6 +77,37 @@ class LinuxServiceTests(unittest.TestCase):
         self.assertEqual(published.name, "report (conflict 2026-05-25 23-10-00).txt")
         self.assertEqual(published.read_text(encoding="utf-8"), "incoming")
 
+    def test_copy_request_body_allows_empty_file(self) -> None:
+        temp_path = Path(self._tempdir.name) / "empty-upload.tmp"
+        temp_path.unlink(missing_ok=True)
+
+        size, error = self.module._copy_request_body_to_temp(
+            io.BytesIO(b""),
+            temp_path,
+            0,
+            max_bytes=10,
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(size, 0)
+        self.assertEqual(temp_path.read_bytes(), b"")
+        temp_path.unlink()
+
+    def test_copy_request_body_rejects_negative_length(self) -> None:
+        temp_path = Path(self._tempdir.name) / "negative-upload.tmp"
+        temp_path.unlink(missing_ok=True)
+
+        size, error = self.module._copy_request_body_to_temp(
+            io.BytesIO(b""),
+            temp_path,
+            -1,
+            max_bytes=10,
+        )
+
+        self.assertEqual(size, 0)
+        self.assertEqual(error, "invalid content length")
+        self.assertFalse(temp_path.exists())
+
     def test_open_link_reports_missing_xdg_open(self) -> None:
         with mock.patch.object(self.module.shutil, "which", return_value=None):
             opened, error = self.module._open_link("https://example.com")
@@ -125,7 +157,7 @@ class LinuxServiceTests(unittest.TestCase):
         update_mock.assert_called_once_with("copied just now", "local")
         write_mock.assert_called_once_with("copied just now")
 
-    def test_deskflow_supervisor_stops_after_clean_launcher_exit(self) -> None:
+    def test_deskflow_supervisor_retries_after_clean_launcher_exit(self) -> None:
         process = mock.Mock()
         process.poll.return_value = 0
         self.module.DESKFLOW_PROCESS = process
@@ -137,17 +169,49 @@ class LinuxServiceTests(unittest.TestCase):
                 mock.patch.object(self.module, "deskflow_start_script", return_value=Path("/tmp/start-deskflow-client.sh")),
                 mock.patch.object(self.module, "_start_deskflow_process") as start_mock,
                 mock.patch.object(self.module, "_log"),
+                mock.patch.object(self.module.time, "monotonic", return_value=100.0),
             ):
                 self.module._ensure_deskflow_running()
                 self.module._ensure_deskflow_running()
 
             self.assertIsNone(self.module.DESKFLOW_PROCESS)
-            self.assertTrue(self.module.DESKFLOW_SUPERVISION_DISABLED)
+            self.assertFalse(self.module.DESKFLOW_SUPERVISION_DISABLED)
+            self.assertEqual(self.module.DESKFLOW_RETRY_AFTER, 100.0 + self.module.DESKFLOW_RETRY_SECONDS)
             start_mock.assert_not_called()
         finally:
             self.module.DESKFLOW_PROCESS = None
             self.module.DESKFLOW_RETRY_AFTER = 0.0
             self.module.DESKFLOW_SUPERVISION_DISABLED = False
+
+    def test_start_deskflow_process_writes_role_log(self) -> None:
+        script = Path(self._tempdir.name) / "start-deskflow-client.sh"
+        script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+        original_enabled = self.module.CONFIG.deskflow_enabled
+        original_role = self.module.CONFIG.deskflow_role
+        original_script = self.module.CONFIG.deskflow_client_start_script
+
+        process = mock.Mock()
+        process.pid = 1234
+        try:
+            self.module.CONFIG.deskflow_enabled = True
+            self.module.CONFIG.deskflow_role = "client"
+            self.module.CONFIG.deskflow_client_start_script = script
+            with mock.patch.object(self.module.subprocess, "Popen", return_value=process) as popen_mock:
+                result = self.module._start_deskflow_process()
+
+            self.assertIs(result, process)
+            log_path = self.module.CONFIG.state_dir / "deskflow-client.log"
+            self.assertTrue(log_path.exists())
+            self.assertIn(str(script), log_path.read_text(encoding="utf-8"))
+            popen_mock.assert_called_once()
+            self.assertEqual(popen_mock.call_args.args[0], [str(script)])
+            self.assertIn("stdout", popen_mock.call_args.kwargs)
+            self.assertEqual(popen_mock.call_args.kwargs["stderr"], self.module.subprocess.STDOUT)
+        finally:
+            self.module.CONFIG.deskflow_enabled = original_enabled
+            self.module.CONFIG.deskflow_role = original_role
+            self.module.CONFIG.deskflow_client_start_script = original_script
 
     def test_vault_atomic_write_replaces_existing_file(self) -> None:
         vault = Path(self._tempdir.name) / "atomic-vault"

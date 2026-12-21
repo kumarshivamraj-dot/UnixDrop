@@ -143,6 +143,106 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("config file: /tmp/unixdrop-config.json", lines)
         self.assertIn("peer receiver URL: http://peer:8765", lines)
 
+    def test_status_accepts_local_receiver_when_service_manager_is_inactive(self) -> None:
+        from unixdrop.config import AppConfig
+        from unixdrop.status import status_lines
+
+        cfg = AppConfig(
+            auth_token="token",
+            receiver_url="http://peer:8765",
+            drop_dir=Path("/tmp/drop"),
+            inbox_dir=Path("/tmp/inbox"),
+            clipboard_mode="off",
+        )
+
+        with (
+            mock.patch("unixdrop.status.sys.platform", "linux"),
+            mock.patch("unixdrop.status.shutil.which", return_value="/bin/systemctl"),
+            mock.patch(
+                "unixdrop.status.subprocess.run",
+                return_value=mock.Mock(stdout="inactive\n", stderr="", returncode=3),
+            ),
+            mock.patch("unixdrop.status._check_local_receiver_runtime", return_value=(True, "local receiver reachable")),
+            mock.patch("unixdrop.status._check_health", return_value=(False, {}, "offline", None)),
+            mock.patch("unixdrop.status._pending_drop_files", return_value=0),
+            mock.patch("unixdrop.status._read_state", return_value={}),
+            mock.patch("unixdrop.status._vault_status", return_value=["obsidian sync enabled: false"]),
+        ):
+            lines = status_lines(config=cfg)
+
+        self.assertTrue(any(line.startswith("Local node service running: yes") for line in lines))
+        self.assertTrue(any("local receiver reachable" in line for line in lines))
+
+    def test_health_accepts_local_receiver_when_systemd_is_inactive(self) -> None:
+        from unixdrop.config import AppConfig
+        from unixdrop.health import _check_systemd_local
+
+        cfg = AppConfig(auth_token="token", receiver_url="http://peer:8765")
+
+        with (
+            mock.patch("unixdrop.health.shutil.which", return_value="/bin/systemctl"),
+            mock.patch(
+                "unixdrop.health.subprocess.run",
+                return_value=mock.Mock(stdout="inactive\n", stderr="", returncode=3),
+            ),
+            mock.patch("unixdrop.health._check_local_receiver_runtime", return_value=(True, "local receiver reachable")),
+        ):
+            ok, detail = _check_systemd_local(cfg)
+
+        self.assertTrue(ok)
+        self.assertIn("local receiver reachable", detail)
+
+    def test_status_local_receiver_rejects_non_object_health_payload(self) -> None:
+        from unixdrop.config import AppConfig
+        from unixdrop.status import _check_local_receiver_runtime
+
+        cfg = AppConfig(auth_token="token", receiver_url="http://peer:8765")
+        response = mock.Mock()
+        response.read.return_value = b"[]"
+        response.__enter__ = mock.Mock(return_value=response)
+        response.__exit__ = mock.Mock(return_value=None)
+
+        with mock.patch("unixdrop.status.request.urlopen", return_value=response):
+            ok, detail = _check_local_receiver_runtime(cfg)
+
+        self.assertFalse(ok)
+        self.assertIn("expected object", detail)
+
+    def test_status_vault_status_reports_invalid_remote_manifest(self) -> None:
+        from unixdrop.config import AppConfig
+        from unixdrop.status import _vault_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                auth_token="token",
+                receiver_url="http://peer:8765",
+                obsidian_enabled=True,
+                obsidian_vault_dir=Path(tmp) / "vault",
+            )
+
+            with mock.patch("unixdrop.status._fetch_json", return_value={"files": "bad-shape"}):
+                lines = _vault_status(cfg, {}, Path(tmp) / "state.json")
+
+        self.assertEqual(lines[0], "obsidian sync enabled: true")
+        self.assertIn("vault drift: unknown", lines[1])
+        self.assertIn("files must be a list", lines[1])
+
+    def test_health_local_receiver_rejects_non_object_health_payload(self) -> None:
+        from unixdrop.config import AppConfig
+        from unixdrop.health import _check_local_receiver_runtime
+
+        cfg = AppConfig(auth_token="token", receiver_url="http://peer:8765")
+        response = mock.Mock()
+        response.read.return_value = b"[]"
+        response.__enter__ = mock.Mock(return_value=response)
+        response.__exit__ = mock.Mock(return_value=None)
+
+        with mock.patch("unixdrop.health.request.urlopen", return_value=response):
+            ok, detail = _check_local_receiver_runtime(cfg)
+
+        self.assertFalse(ok)
+        self.assertIn("expected object", detail)
+
     def test_doctor_report_json_shape(self) -> None:
         from unixdrop.doctor import doctor_report
 

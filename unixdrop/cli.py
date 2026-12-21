@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib import error, request
 from urllib.parse import unquote, urlparse
 
-from unixdrop.config import DEFAULT_CONFIG_PATH, load_config
+from unixdrop.config import DEFAULT_CONFIG_PATH, format_http_url, load_config
 from unixdrop.http_transfer import post_file
 
 
@@ -297,6 +297,8 @@ def _normalized_receiver_url(value: str) -> str:
     if not raw:
         raise ValueError("empty peer receiver URL")
     if "://" not in raw:
+        if raw.count(":") > 1 and not raw.startswith("["):
+            raw = f"[{raw}]"
         raw = f"http://{raw}"
     parsed = urlparse(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -305,10 +307,7 @@ def _normalized_receiver_url(value: str) -> str:
         port = parsed.port or 8765
     except ValueError as exc:
         raise ValueError(f"invalid peer receiver URL: {exc}") from None
-    host = parsed.hostname
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return f"{parsed.scheme}://{host}:{port}"
+    return format_http_url(parsed.hostname, port, parsed.scheme)
 
 
 def _discover_receiver_url(timeout_seconds: float) -> tuple[str | None, str]:
@@ -322,7 +321,7 @@ def _discover_receiver_url(timeout_seconds: float) -> tuple[str | None, str]:
         return None, "no peer discovered on LAN"
     host, payload = result
     name = str(payload.get("name", "peer") or "peer")
-    return f"http://{host}:8765", f"discovered {name} at {host}; inferred UnixDrop receiver port 8765"
+    return format_http_url(host, 8765), f"discovered {name} at {host}; inferred UnixDrop receiver port 8765"
 
 
 def _probe_receiver(receiver_url: str, timeout_seconds: int = 2) -> tuple[bool, str]:
@@ -550,7 +549,12 @@ def _load_dropwatch_state(state_path: Path) -> dict:
 
 def _save_dropwatch_state(state_path: Path, state: dict) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    temporary = state_path.with_name(f".{state_path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, state_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _sync_dropwatch_once(

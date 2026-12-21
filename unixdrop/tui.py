@@ -9,11 +9,12 @@ import socket
 import subprocess
 import sys
 import termios
+import textwrap
 import time
 import tty
 from contextlib import contextmanager
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import pstdev
 from urllib.parse import urlparse
@@ -27,10 +28,14 @@ from unixdrop.status import status_lines
 HEALTH_RE = re.compile(r"^\[(ok|fail)\]\s+(.+?):\s*(.*)$")
 LATENCY_RE = re.compile(r"^(?P<value>\d+(?:\.\d+)?)\s*ms$", re.IGNORECASE)
 MAX_EVENT_DETAIL = 220
+DESKFLOW_LOG_PROBLEM_MAX_AGE_SECONDS = 600
 DESKFLOW_LOG_PROBLEM_RE = re.compile(
     r"(already connected|cannot|connection refused|error|failed|incompatible|new client is unresponsive|protocol error|refused|timed out)",
     re.IGNORECASE,
 )
+DESKFLOW_LOG_TIMESTAMP_RE = re.compile(r"^\[(?P<timestamp>\d{4}-\d{2}-\d{2}T[^\]]+)\]")
+DESKFLOW_PROCESS_RE = re.compile(r"^(deskflow|barrier|synergy)", re.IGNORECASE)
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
 def _parse_health(lines: list[str]) -> list[tuple[bool, str, str]]:
@@ -62,7 +67,17 @@ def _event_line(level: str, detail: str) -> str:
     return f"{timestamp} {level.upper()}: {clean}"
 
 
+def _event_suffix(level: str, detail: str) -> str:
+    clean = " ".join(str(detail).split())
+    if len(clean) > MAX_EVENT_DETAIL:
+        clean = clean[: MAX_EVENT_DETAIL - 3] + "..."
+    return f"{level.upper()}: {clean}"
+
+
 def _record_event(events: deque[str], level: str, detail: str) -> None:
+    suffix = _event_suffix(level, detail)
+    if events and events[-1].endswith(suffix):
+        return
     events.append(_event_line(level, detail))
 
 
@@ -84,6 +99,19 @@ def _cyan(text: str) -> str:
 
 def _dim(text: str) -> str:
     return f"\033[2m{text}\033[0m"
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def _visible_len(text: str) -> int:
+    return len(_strip_ansi(text))
+
+
+def _ljust_visible(text: str, width: int, fillchar: str = " ") -> str:
+    padding = max(width - _visible_len(text), 0)
+    return f"{text}{fillchar * padding}"
 
 
 def _clear() -> None:
@@ -171,42 +199,64 @@ def _format_jitter_badge(samples: list[float]) -> str:
     return _red(f"jitter {jitter_ms:.0f} ms")
 
 
+def _mouse_transfer_badge(status: dict[str, str]) -> str:
+    value = status.get("mouse transfer", "").strip().lower()
+    if value.startswith("ready"):
+        return _green("mouse ready")
+    if value.startswith("not ready"):
+        return _red("mouse not ready")
+    if value.startswith("off"):
+        return _yellow("mouse off")
+    return _yellow("mouse unknown")
+
+
+def _deskflow_role_badge(status: dict[str, str]) -> str:
+    deskflow_enabled = status.get("deskflow_enabled", "no")
+    deskflow_role = status.get("deskflow_role", "off")
+    if deskflow_enabled.startswith("yes") and deskflow_role != "off":
+        return _cyan(f"deskflow {deskflow_role}")
+    return _yellow("deskflow off")
+
+
 def _top_summary(status: dict[str, str], latency_samples: list[float]) -> str:
     receiver = status.get("peer receiver reachable", "unknown")
     clipboard_mode = status.get("clipboard_mode", "unknown")
-    deskflow_enabled = status.get("deskflow_enabled", "no")
-    deskflow_role = status.get("deskflow_role", "off")
     peer_hostname = status.get("peer hostname", "unknown")
     latency = _parse_latency_ms(status.get("peer receiver latency", "unknown"))
-    receiver_badge = _green("receiver up") if receiver.startswith("yes") else _red("receiver down")
-    deskflow_badge = (
-        _green(f"deskflow {deskflow_role}")
-        if deskflow_enabled.startswith("yes") and deskflow_role != "off"
-        else _yellow("deskflow off")
-    )
+    receiver_badge = _receiver_badge(receiver)
     return " | ".join(
         (
+            _mouse_transfer_badge(status),
             receiver_badge,
             _format_latency_badge(latency),
             _format_jitter_badge(latency_samples),
+            _deskflow_role_badge(status),
             _cyan(f"clipboard {clipboard_mode}"),
-            deskflow_badge,
             _cyan(f"peer {peer_hostname}"),
         )
     )
 
 
+def _receiver_badge(receiver: str) -> str:
+    normalized = str(receiver).strip().lower()
+    if normalized.startswith("yes"):
+        return _green("receiver up")
+    if normalized.startswith("no"):
+        return _red("receiver down")
+    return _yellow("receiver unknown")
+
+
 def _panel_width(lines: list[str], title: str) -> int:
-    content_width = max([len(title)] + [len(line) for line in lines])
+    content_width = max([len(title)] + [_visible_len(line) for line in lines])
     return max(content_width + 2, 28)
 
 
 def _panel_lines(title: str, body: list[str]) -> list[str]:
     width = _panel_width(body, title)
-    top = f"+-{title.ljust(width - 2, '-')}-+"
+    top = f"+-{title.ljust(width - 4, '-')}-+"
     lines = [top]
     for line in body:
-        lines.append(f"| {line.ljust(width - 4)} |")
+        lines.append(f"| {_ljust_visible(line, width - 4)} |")
     lines.append(f"+{'-' * (width - 2)}+")
     return lines
 
@@ -216,6 +266,14 @@ def _terminal_width(default: int = 88) -> int:
         return os.get_terminal_size().columns
     except OSError:
         return default
+
+
+def _terminal_size() -> tuple[int, int]:
+    try:
+        size = os.get_terminal_size()
+        return size.columns, size.lines
+    except OSError:
+        return 80, 24
 
 
 def _truncate_middle(value: str, width: int) -> str:
@@ -265,9 +323,10 @@ def _drop_panel_lines(status: dict[str, str], width: int | None = None) -> list[
 
 def _center_badges(badges: list[str], width: int) -> str:
     text = "  ".join(badges)
-    if len(text) >= width:
+    visible_width = _visible_len(text)
+    if visible_width >= width:
         return text
-    padding = width - len(text)
+    padding = width - visible_width
     left = padding // 2
     right = padding - left
     return f"{' ' * left}{text}{' ' * right}"
@@ -440,11 +499,31 @@ def _deskflow_log_candidates(role: str) -> list[Path]:
     return [path for path in candidates if path.exists()]
 
 
+def _deskflow_log_line_recent(line: str, log_path: Path, *, max_age_seconds: int = DESKFLOW_LOG_PROBLEM_MAX_AGE_SECONDS) -> bool:
+    now = datetime.now()
+    matched = DESKFLOW_LOG_TIMESTAMP_RE.match(line.strip())
+    if matched:
+        raw_timestamp = matched.group("timestamp")
+        try:
+            timestamp = datetime.fromisoformat(raw_timestamp)
+        except ValueError:
+            timestamp = None
+        if timestamp is not None:
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.astimezone().replace(tzinfo=None)
+            age = now - timestamp
+            return timedelta(0) <= age <= timedelta(seconds=max_age_seconds)
+    try:
+        return now - datetime.fromtimestamp(log_path.stat().st_mtime) <= timedelta(seconds=max_age_seconds)
+    except OSError:
+        return False
+
+
 def _deskflow_recent_problem(role: str) -> str | None:
     for log_path in _deskflow_log_candidates(role):
         tail = _tail_file(log_path, max_chars=5000)
         for line in reversed(tail.splitlines()):
-            if DESKFLOW_LOG_PROBLEM_RE.search(line):
+            if DESKFLOW_LOG_PROBLEM_RE.search(line) and _deskflow_log_line_recent(line, log_path):
                 detail = f"{line} (log: {log_path})"
                 if role == "server":
                     peer_name = _saved_deskflow_peer_name()
@@ -454,21 +533,63 @@ def _deskflow_recent_problem(role: str) -> str | None:
     return None
 
 
-def _tcp_listen_detected(port: int) -> bool:
-    if _local_tcp_open("127.0.0.1", port):
-        return True
+def _lsof_process_rows(output: str) -> list[str]:
+    rows: list[str] = []
+    for line in output.splitlines()[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        command = stripped.split(None, 1)[0]
+        rows.append(command)
+    return rows
+
+
+def _deskflow_process_in_lsof_output(output: str) -> bool:
+    return any(DESKFLOW_PROCESS_RE.search(command) for command in _lsof_process_rows(output))
+
+
+def _deskflow_lsof_owner_detail(output: str) -> str:
+    rows = [line.strip() for line in output.splitlines()[1:3] if line.strip()]
+    return " ".join(rows) or output.strip()
+
+
+def _deskflow_tcp_status(port: int, tcp_state: str, unavailable_open_check: bool = False) -> tuple[bool, str]:
     try:
         result = subprocess.run(
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            ["lsof", "-nP", f"-iTCP:{port}", f"-sTCP:{tcp_state}"],
             capture_output=True,
             text=True,
             check=False,
         )
     except FileNotFoundError:
-        return False
-    except Exception:
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
+        if unavailable_open_check and _local_tcp_open("127.0.0.1", port):
+            return True, f"TCP {port} is open; process owner unknown because lsof is unavailable"
+        return False, f"TCP {port} {tcp_state.lower()} state cannot be verified because lsof is unavailable"
+    except Exception as exc:
+        if unavailable_open_check and _local_tcp_open("127.0.0.1", port):
+            return True, f"TCP {port} is open; process owner unknown because lsof failed: {exc}"
+        return False, f"TCP {port} {tcp_state.lower()} state cannot be verified because lsof failed: {exc}"
+
+    if result.returncode != 0 or not result.stdout.strip():
+        if tcp_state == "LISTEN":
+            return False, f"TCP {port} is not listening"
+        return False, f"TCP {port} has no established Deskflow connection"
+    if _deskflow_process_in_lsof_output(result.stdout):
+        if tcp_state == "LISTEN":
+            return True, f"Deskflow-compatible process is listening on TCP {port}"
+        return True, f"Deskflow-compatible process has an established TCP {port} connection"
+    owner = _deskflow_lsof_owner_detail(result.stdout)
+    if tcp_state == "LISTEN":
+        return False, f"TCP {port} is owned by a non-Deskflow process: {owner}"
+    return False, f"TCP {port} established connection is owned by a non-Deskflow process: {owner}"
+
+
+def _deskflow_tcp_listener_status(port: int) -> tuple[bool, str]:
+    return _deskflow_tcp_status(port, "LISTEN", unavailable_open_check=True)
+
+
+def _deskflow_tcp_established_status(port: int) -> tuple[bool, str]:
+    return _deskflow_tcp_status(port, "ESTABLISHED")
 
 
 def _deskflow_runtime_check(status: dict[str, str]) -> tuple[bool, str, str] | None:
@@ -477,16 +598,38 @@ def _deskflow_runtime_check(status: dict[str, str]) -> tuple[bool, str, str] | N
     if not enabled or role == "off":
         return None
 
-    if role == "server" and not _tcp_listen_detected(24800):
-        return False, "Deskflow runtime", "server role is configured but TCP 24800 is not listening"
-
-    problem = _deskflow_recent_problem(role)
-    if problem:
-        return False, "Deskflow runtime", problem
+    if role == "server":
+        listening, listen_detail = _deskflow_tcp_listener_status(24800)
+        if not listening:
+            return False, "Deskflow runtime", f"server role is configured but {listen_detail}"
+        connected, connection_detail = _deskflow_tcp_established_status(24800)
+        if not connected:
+            problem = _deskflow_recent_problem(role)
+            return False, "Deskflow runtime", f"server is listening but mouse transfer is not ready: {problem or connection_detail}"
 
     if role == "server":
-        return True, "Deskflow runtime", "server listening on TCP 24800"
-    return True, "Deskflow runtime", "no recent Deskflow client errors found"
+        return True, "Deskflow runtime", f"{listen_detail}; established client connection verified"
+    if not _deskflow_role_running("client"):
+        return False, "Deskflow runtime", "client role is configured but no Deskflow client process is running"
+    connected, connection_detail = _deskflow_tcp_established_status(24800)
+    if not connected:
+        problem = _deskflow_recent_problem(role)
+        return False, "Deskflow runtime", f"client process is running but mouse transfer is not ready: {problem or connection_detail}"
+    return True, "Deskflow runtime", connection_detail
+
+
+def _mouse_transfer_status(
+    status: dict[str, str],
+    deskflow_check: tuple[bool, str, str] | None,
+) -> str:
+    enabled = status.get("deskflow_enabled", "no").startswith("yes")
+    role = status.get("deskflow_role", "off")
+    if not enabled or role == "off":
+        return "off (Deskflow is not enabled)"
+    if deskflow_check is None:
+        return "unknown (Deskflow runtime was not checked)"
+    state = "ready" if deskflow_check[0] else "not ready"
+    return f"{state} ({deskflow_check[2]})"
 
 
 def _spawn_logged_process(
@@ -643,6 +786,11 @@ def _quick_setup_deskflow(peer_hostname: str = "") -> tuple[bool, str]:
     )
     if not config_ok:
         return False, config_detail
+    if role == "server":
+        peer_host = client_name if "." in client_name else f"{client_name}.local"
+        receiver_ok, receiver_detail = _sync_receiver_endpoint("", _receiver_url_from_host(peer_host))
+        if not receiver_ok:
+            return False, receiver_detail
     started, start_detail = _start_deskflow_now()
     if not started:
         return False, f"{config_detail}; {start_detail}"
@@ -797,15 +945,18 @@ def _startup_deskflow_prompt(reason: str = "") -> tuple[bool, str]:
     print("")
     peer_default = _configured_peer_receiver_host()
     if sys.platform == "darwin":
-        peer_receiver = _prompt_line_default("Peer UnixDrop IP/host (Linux)", peer_default)
+        saved_name = _saved_deskflow_peer_name()
+        if saved_name:
+            peer_default = saved_name if "." in saved_name else f"{saved_name}.local"
+        peer_receiver = _prompt_line_default("Peer UnixDrop hostname (Linux)", peer_default)
         client_name = _prompt_line_default(
             "Deskflow client screen name (Linux hostname)",
             _saved_deskflow_peer_name() or "peer-laptop",
         )
         return _configure_startup_deskflow(peer_receiver=peer_receiver, client_name=client_name)
     if sys.platform.startswith("linux"):
-        server_host = _prompt_line_default("Deskflow server IP/host (Mac)", peer_default)
-        peer_receiver = _prompt_line_default("Peer UnixDrop IP/host", server_host)
+        server_host = _prompt_line_default("Deskflow server hostname (Mac)", peer_default)
+        peer_receiver = _prompt_line_default("Peer UnixDrop hostname", server_host)
         return _configure_startup_deskflow(peer_receiver=peer_receiver, server_host=server_host)
     return False, f"automatic startup setup is unsupported on {sys.platform}"
 
@@ -840,13 +991,15 @@ def _receiver_url_from_host(value: str) -> str:
     text = value.strip()
     if not text:
         return ""
+    port: int | None = None
     try:
-        host, _port = _parse_receiver_override(text)
+        host, port = _parse_receiver_override(text)
     except (TypeError, ValueError):
         host = text
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    return f"http://{host}:8765"
+    receiver_port = port if port is not None and port != 24800 else 8765
+    return f"http://{host}:{receiver_port}"
 
 
 def _receiver_url_from_override(value: str) -> str:
@@ -854,6 +1007,13 @@ def _receiver_url_from_override(value: str) -> str:
     if not endpoint:
         return ""
     return f"http://{endpoint}"
+
+
+def _receiver_url_from_parts(host: str, port: int) -> str:
+    formatted_host = host.strip()
+    if ":" in formatted_host and not formatted_host.startswith("["):
+        formatted_host = f"[{formatted_host}]"
+    return f"http://{formatted_host}:{port}"
 
 
 def _deskflow_endpoint_from_host(value: str) -> str:
@@ -931,14 +1091,15 @@ def _sync_receiver_endpoint(
     receiver["host"] = host
     receiver["port"] = port
     raw["receiver"] = receiver
-    raw["receiver_url"] = f"http://{host}:{port}"
+    receiver_url_value = _receiver_url_from_parts(host, port)
+    raw["receiver_url"] = receiver_url_value
 
     try:
         _write_config_payload(raw)
     except Exception as exc:
         return False, f"failed to write unixdrop config: {exc}"
 
-    return True, f"receiver endpoint set to http://{host}:{port}"
+    return True, f"receiver endpoint set to {receiver_url_value}"
 
 
 def _start_deskflow_now() -> tuple[bool, str]:
@@ -958,14 +1119,15 @@ def _start_deskflow_now() -> tuple[bool, str]:
 
     running_role = _current_deskflow_role()
     if running_role and running_role == role:
-        problem = _deskflow_recent_problem(running_role)
-        if problem:
-            return False, f"deskflow {running_role} is running but recent logs show a transfer failure: {problem}"
+        runtime_check = _deskflow_runtime_check({"deskflow_enabled": "yes", "deskflow_role": running_role})
+        if runtime_check is not None and not runtime_check[0]:
+            return False, f"deskflow {running_role} already running but not ready: {runtime_check[2]}"
         if role_was_off:
             role_ok, role_detail = _set_deskflow_role(role)
             if not role_ok:
                 return False, role_detail
-        return True, f"deskflow {running_role} already running; no action needed"
+        ready_detail = runtime_check[2] if runtime_check is not None else "runtime state verified"
+        return True, f"deskflow {running_role} already running and ready; {ready_detail}"
     if not script.exists():
         return False, f"deskflow {role} start script missing: {script}"
     if not os.access(script, os.X_OK):
@@ -1013,9 +1175,8 @@ def _open_drop_folder_now() -> tuple[bool, str]:
 
 def _local_tcp_open(host: str, port: int) -> bool:
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.2)
-            return sock.connect_ex((host, int(port))) == 0
+        with socket.create_connection((host, int(port)), timeout=0.2):
+            return True
     except Exception:
         return False
 
@@ -1249,12 +1410,13 @@ def _deskflow_script_for_role(cfg, role: str) -> Path:
     return cfg.deskflow_client_start_script
 
 
-def _stop_all_now() -> tuple[bool, str]:
+def _stop_all_now(*, disable_config: bool = True) -> tuple[bool, str]:
     errors: list[str] = []
 
-    config_ok, config_detail = _set_deskflow_off()
-    if not config_ok:
-        errors.append(config_detail)
+    if disable_config:
+        config_ok, config_detail = _set_deskflow_off()
+        if not config_ok:
+            errors.append(config_detail)
 
     if sys.platform == "darwin":
         plists = [
@@ -1355,67 +1517,72 @@ def _render(
     interval: float,
     message: str,
     events: list[str] | None = None,
+    setup_result: tuple[bool, str] | None = None,
 ) -> None:
+    width, height = _terminal_size()
+    width = max(width, 1)
+    peer_name = status.get("peer hostname", "unknown").strip()
+    receiver_ready = status.get("peer receiver reachable", "").lower().startswith("yes")
+    peer_known = peer_name.lower() not in {"", "unknown", "localhost", socket.gethostname().lower()}
+    mouse_ready = status.get("mouse transfer", "").lower().startswith("ready")
+    deskflow_on = status.get("deskflow_enabled", "no").lower().startswith("yes")
+    paired = receiver_ready and peer_known and deskflow_on and mouse_ready
+    if paired:
+        headline = f"PAIRED WITH {peer_name}  |  mouse and files ready"
+    elif receiver_ready and peer_known:
+        headline = f"CONNECTED TO {peer_name}  |  mouse {'not ready' if deskflow_on else 'off'}"
+    else:
+        headline = "NOT PAIRED  |  waiting for peer connection"
+    failed = [(name, detail) for ok, name, detail in checks if not ok]
+    lines = [f"DESKBRIDGE  ·  {snapshot_time}", headline]
+    if setup_result is not None and (setup_result[0] or not paired):
+        ok, detail = setup_result
+        lines.extend(["", f"SETUP: {'READY' if ok else 'NEEDS ATTENTION'}"])
+        lines.extend(textwrap.wrap(" ".join(detail.split()), width=max(width - 2, 1), break_long_words=True)[:2])
+        if not ok:
+            lines.extend(["Troubleshoot: e edit endpoints; d retry Deskflow", "More checks: deskbridge doctor"])
+    elif message and message != "ready" and not paired:
+        lines.extend(["", f"Message: {' '.join(message.split())}"])
+
+    lines.extend([
+        "",
+        "CONNECTION",
+        f"  Mouse      {status.get('mouse transfer', 'unknown')}",
+        f"  Receiver   {status.get('peer receiver reachable', 'unknown')}  ·  {status.get('peer receiver latency', 'unknown')}",
+        f"  Deskflow   {status.get('deskflow_role', 'off')}  ·  Clipboard {status.get('clipboard_mode', 'unknown')}",
+        "",
+        f"CHECKS  ·  {len(checks) - len(failed)} passed  ·  {len(failed)} {'issue' if len(failed) == 1 else 'issues'}",
+    ])
+    if failed:
+        lines.extend(f"  FAIL {name}: {detail}" for name, detail in failed[:3])
+        if len(failed) > 3:
+            lines.append(f"  +{len(failed) - 3} more issues; run deskbridge doctor")
+    else:
+        lines.append("  All checks passed")
+    lines.extend([
+        "",
+        "FILES",
+        f"  Drop       {status.get('local drop folder', 'unknown')}",
+        f"  Inbox      {status.get('local inbox', 'unknown')}",
+        f"  Queue      {_drop_queue_summary(status.get('pending files in drop folder', 'unknown'))}",
+        f"  Last sent  {status.get('last upload result', 'none')}",
+    ])
+    footer = ["s Setup   e Endpoints   d Deskflow   r Reverse", "o Open drop   x Stop all   q Quit & stop sharing"]
+    body_rows = max(height - len(footer) - 2, 1)
+    visible = [_truncate_middle(line, width) for line in lines[:body_rows]]
+    if len(visible) > 1:
+        visible[1] = _green(visible[1]) if paired else _yellow(visible[1]) if receiver_ready else _red(visible[1])
+    for index, line in enumerate(visible):
+        if line.startswith("  FAIL"):
+            visible[index] = _red(line)
+        elif line in {"CONNECTION", "FILES"} or line.startswith("CHECKS") or line.startswith("SETUP:"):
+            visible[index] = _cyan(line)
+    if height > len(footer) + 2:
+        while visible and not visible[-1]:
+            visible.pop()
+        visible.extend(["", *(_truncate_middle(line, width) for line in footer)])
     _clear()
-    print(_cyan("Deskbridge TUI"))
-    print(f"Updated: {snapshot_time} | refresh={interval:.1f}s")
-    summary_line = _top_summary(status, latency_samples)
-    summary_width = max(78, len(summary_line) + 4)
-    summary_body = [
-        _center_badges(
-            [
-                _green("receiver up") if status.get("peer receiver reachable", "unknown").startswith("yes") else _red("receiver down"),
-                _format_latency_badge(_parse_latency_ms(status.get("peer receiver latency", "unknown"))),
-                _format_jitter_badge(latency_samples),
-            ],
-            summary_width - 4,
-        ),
-        _center_badges(
-            [
-                _cyan(f"clipboard {status.get('clipboard_mode', 'unknown')}"),
-                _cyan(f"peer {status.get('peer hostname', 'unknown')}"),
-                _green(f"deskflow {status.get('deskflow_role', 'off')}")
-                if status.get("deskflow_enabled", "no").startswith("yes") and status.get("deskflow_role", "off") != "off"
-                else _yellow("deskflow off"),
-            ],
-            summary_width - 4,
-        ),
-    ]
-    for line in _panel_lines("connection summary", summary_body):
-        print(line)
-    print("keys: s setup, q close UI, x stop all, e endpoints, d deskflow, r reverse, o drop")
-    print("")
-
-    receiver = status.get("peer receiver reachable", "unknown")
-    receiver_latency = status.get("peer receiver latency", "unknown")
-    clipboard_mode = status.get("clipboard_mode", "unknown")
-    deskflow_enabled = status.get("deskflow_enabled", "no")
-    deskflow_role = status.get("deskflow_role", "off")
-    deskflow_hint = (
-        f"{deskflow_role} (managed by unixdrop)" if deskflow_enabled.startswith("yes") else "managed by unixdrop"
-    )
-    print(f"Receiver: {receiver}")
-    print(f"Latency: {receiver_latency}")
-    print(f"Clipboard mode: {clipboard_mode}")
-    print(f"Deskflow: {deskflow_hint}")
-    print(f"Peer hostname: {status.get('peer hostname', 'unknown')}")
-    print(f"Message: {message}")
-    print("")
-
-    for line in _drop_panel_lines(status):
-        print(line)
-    print("")
-
-    print(_dim("Component checks"))
-    for ok, name, detail in checks:
-        label = _green("OK  ") if ok else _red("FAIL")
-        print(f"  {label}  {name:<28} |  {detail}")
-    if events:
-        print("")
-        print(_dim("Recent events"))
-        width = max(_terminal_width() - 4, 40)
-        for event in events[-8:]:
-            print(f"  {_truncate_middle(event, width)}")
+    print("\n".join(visible), end="", flush=True)
 
 
 def _collect_tui_snapshot(events: deque[str]) -> tuple[list[tuple[bool, str, str]], dict[str, str]]:
@@ -1439,6 +1606,7 @@ def _collect_tui_snapshot(events: deque[str]) -> tuple[list[tuple[bool, str, str
             "clipboard_mode": "unknown",
             "deskflow_enabled": "no",
             "deskflow_role": "off",
+            "mouse transfer": "unknown",
             "peer hostname": "unknown",
             "local drop folder": "unknown",
             "local inbox": "unknown",
@@ -1447,6 +1615,7 @@ def _collect_tui_snapshot(events: deque[str]) -> tuple[list[tuple[bool, str, str
         }
 
     deskflow_check = _deskflow_runtime_check(status)
+    status["mouse transfer"] = _mouse_transfer_status(status, deskflow_check)
     if deskflow_check:
         checks.append(deskflow_check)
         if not deskflow_check[0]:
@@ -1455,11 +1624,24 @@ def _collect_tui_snapshot(events: deque[str]) -> tuple[list[tuple[bool, str, str
     return checks, status
 
 
+def _recovery_needed(status: dict[str, str]) -> bool:
+    return (
+        status.get("peer receiver reachable", "").lower().startswith("yes")
+        and status.get("deskflow_enabled", "").lower().startswith("yes")
+        and status.get("deskflow_role") in {"server", "client"}
+        and not status.get("mouse transfer", "").lower().startswith("ready")
+    )
+
+
 def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
     interval = max(interval_seconds, 0.5)
     message = "ready"
     latency_samples = deque(maxlen=8)
     events = deque(maxlen=10)
+    setup_result: tuple[bool, str] | None = None
+    last_refresh_wall = time.time()
+    peer_was_reachable = False
+    recovery_due: float | None = None
     bootstrap_ok, bootstrap_detail = _bootstrap_tui_config()
     message = bootstrap_detail if bootstrap_ok else f"error: {bootstrap_detail}"
     _record_event(events, "info" if bootstrap_ok else "error", bootstrap_detail)
@@ -1467,6 +1649,13 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
     _record_event(events, "info" if receiver_ok else "warn", receiver_detail)
     if bootstrap_ok:
         message = receiver_detail if receiver_ok else f"warning: {receiver_detail}"
+        try:
+            configured_deskflow = load_config().deskflow_enabled
+        except Exception:
+            configured_deskflow = False
+        if configured_deskflow:
+            deskflow_ok, deskflow_detail = _start_deskflow_now()
+            _record_event(events, "info" if deskflow_ok else "warn", deskflow_detail)
     if not once and sys.stdin.isatty():
         setup_needed, setup_detail = _startup_setup_needed()
         if setup_needed:
@@ -1479,19 +1668,47 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
             _record_event(events, "info", setup_detail)
     with _raw_stdin():
         while True:
+            wall_now = time.time()
+            if wall_now - last_refresh_wall > max(8.0, interval * 2):
+                recovery_due = time.monotonic() + 10.0
+                _record_event(events, "info", "wake detected; checking peer connection")
+                receiver_ok, receiver_detail = _start_local_receiver_now()
+                if not receiver_ok:
+                    _record_event(events, "error", f"wake recovery: {receiver_detail}")
+            last_refresh_wall = wall_now
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             health, status = _collect_tui_snapshot(events)
+            peer_reachable = status.get("peer receiver reachable", "").lower().startswith("yes")
+            if peer_was_reachable and not peer_reachable:
+                recovery_due = None
+            elif not peer_was_reachable and peer_reachable:
+                recovery_due = time.monotonic() + 10.0
+            peer_was_reachable = peer_reachable
+            if recovery_due is not None and time.monotonic() >= recovery_due:
+                if _recovery_needed(status):
+                    role = status["deskflow_role"]
+                    recovered, detail = _restart_deskflow_role_now(role)
+                    _record_event(events, "info" if recovered else "error", f"wake recovery: {detail}")
+                    message = f"reconnecting {role}" if recovered else f"recovery failed: {detail}"
+                    recovery_due = time.monotonic() + 60.0
+                elif peer_reachable:
+                    recovery_due = None
             latency_ms = _parse_latency_ms(status.get("peer receiver latency", "unknown"))
             if latency_ms is not None:
                 latency_samples.append(latency_ms)
-            _render(now, health, status, list(latency_samples), interval, message, list(events))
+            _render(now, health, status, list(latency_samples), interval, message, list(events), setup_result)
             if once:
                 return 0
             key = _read_key(interval)
             if key and key.lower() == "q":
-                return 0
+                ok, detail = _stop_all_now(disable_config=False)
+                _clear()
+                print(_green(detail) if ok else _red(f"Shutdown incomplete: {detail}"))
+                return 0 if ok else 1
             if not key:
                 continue
+            if key.lower() != "s":
+                setup_result = None
             if key.lower() == "e":
                 deskflow_role = status.get("deskflow_role", "off")
                 if deskflow_role == "off":
@@ -1533,6 +1750,7 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
                 continue
             if key.lower() == "s":
                 ok, detail = _quick_setup_deskflow(status.get("peer hostname", ""))
+                setup_result = (ok, detail)
                 message = detail if ok else f"error: {detail}"
                 _record_event(events, "info" if ok else "error", detail)
                 continue

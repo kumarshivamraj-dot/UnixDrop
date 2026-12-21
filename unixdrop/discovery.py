@@ -31,6 +31,10 @@ def serve(name: str, service_port: int, discovery_port: int = DISCOVERY_PORT) ->
     except OSError as exc:
         sock.close()
         if exc.errno == errno.EADDRINUSE:
+            print(
+                f"Deskflow discovery responder skipped: UDP {discovery_port} is already in use.",
+                file=sys.stderr,
+            )
             return
         raise
     try:
@@ -59,6 +63,19 @@ def _valid_reply(data: bytes) -> dict | None:
         return None
     payload["port"] = port
     return payload
+
+
+def _reachable_hostname(name: str, discovered_host: str) -> str:
+    hostname = name.strip().rstrip(".")
+    if not hostname:
+        return discovered_host
+    if "." not in hostname:
+        hostname += ".local"
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(hostname, None, family=socket.AF_INET)}
+    except OSError:
+        return discovered_host
+    return hostname if discovered_host in addresses else discovered_host
 
 
 def discover(timeout: float = 4.0, discovery_port: int = DISCOVERY_PORT) -> tuple[str, dict] | None:
@@ -133,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     result = discover(args.timeout)
     if result is not None:
         host, payload = result
-        endpoint = f"{host}:{payload['port']}"
+        endpoint = f"{_reachable_hostname(str(payload.get('name', '')), host)}:{payload['port']}"
         if args.cache:
             _write_cache(args.cache.expanduser(), endpoint, str(payload.get("name", "")))
         print(endpoint)

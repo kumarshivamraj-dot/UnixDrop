@@ -21,7 +21,10 @@ from unixdrop.cli import (
     _cmd_setup,
     _deskflow_command_args,
     _drop_destination,
+    _discover_receiver_url,
+    _normalized_receiver_url,
     _send_file_to_receiver,
+    _save_dropwatch_state,
     _stage_drop_files,
     _sync_dropwatch_once,
     _write_dropzone_upload,
@@ -192,6 +195,43 @@ class CliTests(unittest.TestCase):
             payload = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(payload["receiver_url"], "http://192.168.1.10:8765")
 
+    def test_cmd_setup_formats_bare_ipv6_peer_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            args = Namespace(
+                config=str(path),
+                force=False,
+                auth_token=None,
+                peer_url="fd00::70",
+                discover=False,
+                discovery_timeout=0.01,
+                clipboard=None,
+                role=None,
+                client_name=None,
+                direction="right",
+                autostart=False,
+            )
+
+            with (
+                mock.patch("unixdrop.cli._probe_receiver", return_value=(False, "offline")),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = _cmd_setup(args)
+
+            self.assertEqual(result, 0)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["receiver_url"], "http://[fd00::70]:8765")
+
+    def test_discovered_ipv6_peer_url_is_bracketed(self) -> None:
+        with mock.patch("unixdrop.discovery.discover", return_value=("fd00::70", {"name": "peer"})):
+            url, detail = _discover_receiver_url(0.01)
+
+        self.assertEqual(url, "http://[fd00::70]:8765")
+        self.assertIn("fd00::70", detail)
+
+    def test_normalized_receiver_url_formats_bare_ipv6(self) -> None:
+        self.assertEqual(_normalized_receiver_url("fd00::70"), "http://[fd00::70]:8765")
+
     def test_cmd_setup_does_not_change_local_receiver_port_from_peer_url(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
@@ -258,6 +298,15 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 _write_dropzone_upload(Path(tmp), "", b"payload")
+
+    def test_save_dropwatch_state_writes_atomic_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state" / "dropwatch-state.json"
+
+            _save_dropwatch_state(state_path, {"pending": {}, "files": {"report.txt": "abc"}})
+
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["files"]["report.txt"], "abc")
+            self.assertFalse(list(state_path.parent.glob(".dropwatch-state.json.*.tmp")))
 
     def test_send_file_to_receiver_posts_file_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

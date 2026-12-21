@@ -111,6 +111,15 @@ def _validate_receiver_url(raw: object) -> str:
     return value
 
 
+def format_http_url(host: str, port: int, scheme: str = "http") -> str:
+    normalized_host = str(host).strip()
+    if not normalized_host:
+        raise ValueError("host must not be empty")
+    if ":" in normalized_host and not normalized_host.startswith("["):
+        normalized_host = f"[{normalized_host}]"
+    return f"{scheme}://{normalized_host}:{int(port)}"
+
+
 def _validate_path(value: Path, name: str) -> Path:
     if "\x00" in str(value):
         raise ValueError(f"{name} must not contain NUL bytes")
@@ -143,7 +152,7 @@ def _flatten_config(raw: dict) -> tuple[dict, list[str]]:
     if "host" in receiver and "receiver_url" not in flat:
         host = str(receiver.get("host", "127.0.0.1")).strip()
         port = int(receiver.get("port", flat.get("port", 8765)))
-        flat["receiver_url"] = f"http://{host}:{port}"
+        flat["receiver_url"] = format_http_url(host, port)
     if "listen_host" in receiver and "listen_host" not in flat:
         flat["listen_host"] = receiver["listen_host"]
     if "port" in receiver and "port" not in flat:

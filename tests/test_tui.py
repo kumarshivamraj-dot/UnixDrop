@@ -5,7 +5,10 @@ import sys
 import tempfile
 import unittest
 import json
+import io
 from collections import deque
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,13 +22,22 @@ from unixdrop.tui import (
     _configure_startup_deskflow,
     _current_deskflow_role,
     _deskflow_endpoint_from_host,
+    _deskflow_log_line_recent,
     _deskflow_runtime_check,
+    _deskflow_tcp_listener_status,
     _drop_panel_lines,
     _first_endpoint_host,
+    _green,
+    _local_tcp_open,
     _open_drop_folder_now,
+    _panel_lines,
     _parse_health,
     _parse_latency_ms,
     _quick_setup_deskflow,
+    _render,
+    _record_event,
+    _recovery_needed,
+    run_tui,
     _restart_deskflow_client_now,
     _restart_deskflow_role_now,
     _receiver_url_from_host,
@@ -37,11 +49,81 @@ from unixdrop.tui import (
     _swap_deskflow_role_now,
     _top_summary,
     _sync_receiver_endpoint,
+    _yellow,
+    _strip_ansi,
     _update_quick_setup_config,
 )
 
 
 class TuiTests(unittest.TestCase):
+    def test_q_stops_background_services_and_keeps_saved_setup(self) -> None:
+        with (
+            patch("unixdrop.tui._bootstrap_tui_config", return_value=(True, "ready")),
+            patch("unixdrop.tui._start_local_receiver_now", return_value=(True, "running")),
+            patch("unixdrop.tui.load_config", return_value=SimpleNamespace(deskflow_enabled=False)),
+            patch("unixdrop.tui._collect_tui_snapshot", return_value=([], {})),
+            patch("unixdrop.tui._render"),
+            patch("unixdrop.tui._read_key", return_value="q"),
+            patch("unixdrop.tui._stop_all_now", return_value=(True, "stopped")) as stop_mock,
+            patch("unixdrop.tui.sys.stdin.isatty", return_value=False),
+        ):
+            self.assertEqual(run_tui(), 0)
+        stop_mock.assert_called_once_with(disable_config=False)
+
+    def test_wake_recovery_requires_reachable_peer_and_stalled_deskflow(self) -> None:
+        status = {
+            "peer receiver reachable": "yes (reachable)",
+            "deskflow_enabled": "yes",
+            "deskflow_role": "client",
+            "mouse transfer": "not ready (connection lost)",
+        }
+        self.assertTrue(_recovery_needed(status))
+        self.assertFalse(_recovery_needed({**status, "peer receiver reachable": "no"}))
+        self.assertFalse(_recovery_needed({**status, "mouse transfer": "ready (established)"}))
+        self.assertFalse(_recovery_needed({**status, "deskflow_enabled": "no"}))
+
+    def test_setup_troubleshooting_stays_visible_in_small_terminal(self) -> None:
+        status = {
+            "mouse transfer": "not ready (no established connection)",
+            "peer receiver reachable": "no",
+            "peer receiver latency": "unknown",
+            "peer hostname": "peer",
+            "deskflow_role": "client",
+            "clipboard_mode": "two_way",
+        }
+        output = io.StringIO()
+        with patch("unixdrop.tui._terminal_size", return_value=(60, 20)), redirect_stdout(output):
+            _render(
+                "2026-12-20 12:00:00", [(False, "Deskflow runtime", "connection refused")],
+                status, [], 3.0, "error: setup failed", [],
+                (False, "Deskflow setup failed: connection refused"),
+            )
+
+        screen = output.getvalue().replace("\033[2J\033[H", "")
+        self.assertIn("SETUP: NEEDS ATTENTION", screen)
+        self.assertIn("Troubleshoot: e edit endpoints", screen)
+        self.assertIn("deskbridge doctor", screen)
+        self.assertIn("FAIL Deskflow runtime", screen)
+        self.assertLessEqual(len(screen.splitlines()), 19)
+        self.assertTrue(all(len(line) <= 60 for line in screen.splitlines()))
+
+    def test_paired_peer_is_green_and_old_event_is_hidden(self) -> None:
+        status = {
+            "mouse transfer": "ready (established connection)",
+            "peer receiver reachable": "yes (reachable)",
+            "peer hostname": "peer-laptop",
+            "deskflow_enabled": "yes",
+            "deskflow_role": "client",
+        }
+        output = io.StringIO()
+        with patch("unixdrop.tui._terminal_size", return_value=(80, 24)), \
+                patch("unixdrop.tui.socket.gethostname", return_value="this-laptop"), redirect_stdout(output):
+            _render("now", [], status, [], 3.0, "old error", ["ERROR: old connection failure"])
+        screen = output.getvalue()
+        self.assertIn("\033[32mPAIRED WITH peer-laptop", screen)
+        self.assertNotIn("old connection failure", screen)
+        self.assertNotIn("Message: old error", screen)
+
     @patch("unixdrop.tui.subprocess.run")
     @patch("unixdrop.tui.sys.platform", "darwin")
     @patch("unixdrop.tui._set_deskflow_off", return_value=(True, "off"))
@@ -107,14 +189,50 @@ class TuiTests(unittest.TestCase):
         self.assertIn("health collection failed", rendered_events)
         self.assertIn("status collection failed", rendered_events)
 
-    @patch("unixdrop.tui._local_tcp_open", return_value=True)
-    def test_deskflow_runtime_check_reports_recent_server_handshake_failure(self, _tcp_mock) -> None:
+    @patch("unixdrop.tui._deskflow_runtime_check", return_value=(False, "Deskflow runtime", "no established connection"))
+    @patch("unixdrop.tui.status_lines")
+    @patch("unixdrop.tui.health_lines", return_value=["Deskbridge health"])
+    def test_collect_tui_snapshot_records_mouse_transfer_readiness(
+        self,
+        _health_mock,
+        status_mock,
+        _runtime_mock,
+    ) -> None:
+        status_mock.return_value = [
+            "Deskbridge status",
+            "Peer receiver reachable: yes (reachable)",
+            "Peer receiver latency: 5 ms",
+            "clipboard_mode: two_way",
+            "deskflow_enabled: yes",
+            "deskflow_role: client",
+            "peer hostname: peer",
+        ]
+        events = deque(maxlen=10)
+
+        checks, status = _collect_tui_snapshot(events)
+
+        self.assertEqual(status["mouse transfer"], "not ready (no established connection)")
+        self.assertIn((False, "Deskflow runtime", "no established connection"), checks)
+        self.assertIn("Deskflow runtime: no established connection", "\n".join(events))
+
+    def test_record_event_deduplicates_repeated_tail_event(self) -> None:
+        events = deque(maxlen=10)
+
+        _record_event(events, "error", "Deskflow runtime: no established connection")
+        _record_event(events, "error", "Deskflow runtime: no established connection")
+
+        self.assertEqual(len(events), 1)
+
+    @patch("unixdrop.tui._deskflow_tcp_established_status", return_value=(False, "no connection"))
+    @patch("unixdrop.tui._deskflow_tcp_listener_status", return_value=(True, "Deskflow-compatible process is listening on TCP 24800"))
+    def test_deskflow_runtime_check_reports_recent_server_handshake_failure(self, _listener_mock, _connected_mock) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / "state"
             state_dir.mkdir()
+            timestamp = datetime.now().isoformat(timespec="milliseconds")
             (state_dir / "deskflow-server.log").write_text(
-                "[2026-07-24T08:39:57.570] NOTE: new client is unresponsive\n",
+                f"[{timestamp}] NOTE: new client is unresponsive\n",
                 encoding="utf-8",
             )
             config_path = root / "config.json"
@@ -146,6 +264,127 @@ class TuiTests(unittest.TestCase):
         self.assertIn("new client is unresponsive", check[2])
         self.assertIn("expected client screen name: Kashira", check[2])
 
+    @patch("unixdrop.tui._deskflow_tcp_established_status", return_value=(True, "established"))
+    @patch("unixdrop.tui._deskflow_tcp_listener_status", return_value=(True, "Deskflow-compatible process is listening on TCP 24800"))
+    def test_deskflow_runtime_check_ignores_stale_server_log_failure(self, _listener_mock, _connected_mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            stale_timestamp = (datetime.now() - timedelta(hours=2)).isoformat(timespec="milliseconds")
+            (state_dir / "deskflow-server.log").write_text(
+                f"[{stale_timestamp}] NOTE: new client is unresponsive\n",
+                encoding="utf-8",
+            )
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "auth_token": "token",
+                        "receiver_url": "http://192.168.1.103:8765",
+                        "state_dir": str(state_dir),
+                        "deskflow": {
+                            "enabled": True,
+                            "role": "server",
+                            "peer_name": "Kashira",
+                        },
+                    }
+                )
+            )
+
+            with patch.dict(os.environ, {ENV_CONFIG_PATH: str(config_path)}):
+                check = _deskflow_runtime_check({"deskflow_enabled": "yes", "deskflow_role": "server"})
+
+        self.assertIsNotNone(check)
+        assert check is not None
+        self.assertTrue(check[0])
+        self.assertIn("Deskflow-compatible process", check[2])
+
+    def test_deskflow_log_line_ignores_future_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "deskflow-server.log"
+            log_path.write_text("old log\n", encoding="utf-8")
+            future_timestamp = (datetime.now() + timedelta(days=1)).isoformat(timespec="milliseconds")
+
+            self.assertFalse(_deskflow_log_line_recent(f"[{future_timestamp}] error", log_path))
+
+    @patch("unixdrop.tui.subprocess.run")
+    def test_deskflow_tcp_listener_rejects_non_deskflow_port_owner(self, run_mock) -> None:
+        run_mock.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+                "python3  1234 user    3u  IPv4      0      0t0  TCP *:24800 (LISTEN)\n"
+            ),
+            stderr="",
+        )
+
+        ok, detail = _deskflow_tcp_listener_status(24800)
+
+        self.assertFalse(ok)
+        self.assertIn("non-Deskflow process", detail)
+
+    @patch("unixdrop.tui.subprocess.run")
+    def test_deskflow_tcp_listener_ignores_deskflow_text_outside_command_column(self, run_mock) -> None:
+        run_mock.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+                "python3  1234 user    3u  IPv4      0      0t0  TCP deskflow.local:24800 (LISTEN)\n"
+            ),
+            stderr="",
+        )
+
+        ok, detail = _deskflow_tcp_listener_status(24800)
+
+        self.assertFalse(ok)
+        self.assertIn("non-Deskflow process", detail)
+
+    @patch("unixdrop.tui.subprocess.run")
+    def test_deskflow_tcp_listener_accepts_deskflow_port_owner(self, run_mock) -> None:
+        run_mock.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "COMMAND      PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+                "deskflow-   1234 user    3u  IPv4      0      0t0  TCP *:24800 (LISTEN)\n"
+            ),
+            stderr="",
+        )
+
+        ok, detail = _deskflow_tcp_listener_status(24800)
+
+        self.assertTrue(ok)
+        self.assertIn("Deskflow-compatible", detail)
+
+    @patch("unixdrop.tui._deskflow_role_running", return_value=False)
+    def test_deskflow_runtime_check_fails_when_client_process_missing(self, _role_mock) -> None:
+        check = _deskflow_runtime_check({"deskflow_enabled": "yes", "deskflow_role": "client"})
+
+        self.assertIsNotNone(check)
+        assert check is not None
+        self.assertFalse(check[0])
+        self.assertIn("no Deskflow client process", check[2])
+
+    @patch("unixdrop.tui._deskflow_tcp_established_status", return_value=(True, "established"))
+    @patch("unixdrop.tui._deskflow_role_running", return_value=True)
+    def test_deskflow_runtime_check_ok_when_client_process_running(self, _role_mock, _connected_mock) -> None:
+        check = _deskflow_runtime_check({"deskflow_enabled": "yes", "deskflow_role": "client"})
+
+        self.assertIsNotNone(check)
+        assert check is not None
+        self.assertTrue(check[0])
+        self.assertIn("established", check[2])
+
+    @patch("unixdrop.tui._deskflow_tcp_established_status", return_value=(False, "no established client connection"))
+    @patch("unixdrop.tui._deskflow_role_running", return_value=True)
+    def test_deskflow_runtime_check_fails_when_client_has_no_connection(self, _role_mock, _connected_mock) -> None:
+        check = _deskflow_runtime_check({"deskflow_enabled": "yes", "deskflow_role": "client"})
+
+        self.assertIsNotNone(check)
+        assert check is not None
+        self.assertFalse(check[0])
+        self.assertIn("not ready", check[2])
+
     def test_deskflow_endpoint_from_plain_host_adds_port(self) -> None:
         self.assertEqual(_deskflow_endpoint_from_host("192.168.1.50"), "192.168.1.50:24800")
         self.assertEqual(_deskflow_endpoint_from_host("192.168.1.50:24801"), "192.168.1.50:24801")
@@ -153,6 +392,10 @@ class TuiTests(unittest.TestCase):
     def test_receiver_url_from_host_ignores_deskflow_port(self) -> None:
         self.assertEqual(_receiver_url_from_host("192.168.1.50:24800"), "http://192.168.1.50:8765")
         self.assertEqual(_receiver_url_from_host("http://192.168.1.50:24800"), "http://192.168.1.50:8765")
+
+    def test_receiver_url_from_host_preserves_custom_receiver_port(self) -> None:
+        self.assertEqual(_receiver_url_from_host("192.168.1.50:9876"), "http://192.168.1.50:9876")
+        self.assertEqual(_receiver_url_from_host("http://192.168.1.50:9876"), "http://192.168.1.50:9876")
 
     @patch("unixdrop.tui.sys.platform", "darwin")
     @patch("unixdrop.tui._start_deskflow_now", return_value=(True, "started"))
@@ -326,6 +569,37 @@ class TuiTests(unittest.TestCase):
             self.assertTrue(payload["deskflow"]["enabled"])
             self.assertEqual(payload["deskflow"]["role"], "server")
 
+    @patch("unixdrop.tui._deskflow_runtime_check", return_value=(False, "Deskflow runtime", "server is listening but mouse transfer is not ready"))
+    @patch("unixdrop.tui._current_deskflow_role", return_value="server")
+    def test_start_deskflow_reports_existing_role_not_ready(self, _role_mock, _runtime_mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "start-deskflow-server.sh"
+            script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            os.chmod(script, 0o755)
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "auth_token": "token",
+                        "receiver_url": "http://127.0.0.1:8765",
+                        "deskflow": {
+                            "enabled": True,
+                            "role": "server",
+                            "server_start_script": str(script),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch.dict(os.environ, {ENV_CONFIG_PATH: str(config_path)}):
+                ok, detail = _start_deskflow_now()
+
+        self.assertFalse(ok)
+        self.assertIn("already running", detail)
+        self.assertIn("not ready", detail)
+
     @patch("unixdrop.tui.subprocess.run")
     def test_current_role_does_not_guess_plain_deskflow_core_role(self, run_mock) -> None:
         def run_side_effect(command, **_kwargs):
@@ -346,6 +620,7 @@ class TuiTests(unittest.TestCase):
 
         self.assertEqual(_current_deskflow_role(), "server")
 
+    @patch("unixdrop.tui._sync_receiver_endpoint", return_value=(True, "saved hostname"))
     @patch("unixdrop.tui._stop_deskflow_processes", return_value=(True, "stopped"))
     @patch("unixdrop.tui._disable_standalone_deskflow_autostarts", return_value=(True, "disabled"))
     @patch("unixdrop.tui._start_deskflow_now", return_value=(True, "started"))
@@ -353,7 +628,7 @@ class TuiTests(unittest.TestCase):
     @patch("unixdrop.tui._run_deskflow_setup", return_value=(True, "ok"))
     @patch("unixdrop.tui.sys.platform", "darwin")
     def test_quick_setup_mac_uses_peer_hostname(
-        self, setup_mock, _config_mock, _start_mock, _disable_mock, _stop_mock
+        self, setup_mock, _config_mock, _start_mock, _disable_mock, _stop_mock, _receiver_mock
     ) -> None:
         ok, detail = _quick_setup_deskflow("thinkpad.local")
 
@@ -362,6 +637,7 @@ class TuiTests(unittest.TestCase):
         self.assertIn("server", command)
         self.assertIn("thinkpad.local", command)
         self.assertIn("right", command)
+        _receiver_mock.assert_called_once_with("", "http://thinkpad.local:8765")
 
     @patch("unixdrop.tui._stop_deskflow_processes", return_value=(True, "stopped"))
     @patch("unixdrop.tui._disable_standalone_deskflow_autostarts", return_value=(True, "disabled"))
@@ -410,14 +686,40 @@ class TuiTests(unittest.TestCase):
                 "clipboard_mode": "two_way",
                 "deskflow_enabled": "yes",
                 "deskflow_role": "client",
+                "mouse transfer": "ready (established client connection verified)",
                 "peer hostname": "kashira",
             },
             [14.0, 12.0, 16.0],
         )
+        self.assertIn("mouse ready", summary)
         self.assertIn("receiver up", summary)
         self.assertIn("latency 14 ms", summary)
         self.assertIn("jitter", summary)
         self.assertIn("peer kashira", summary)
+
+    def test_top_summary_marks_unknown_receiver_as_unknown_not_down(self) -> None:
+        summary = _top_summary(
+            {
+                "peer receiver reachable": "unknown",
+                "peer receiver latency": "unknown",
+                "clipboard_mode": "off",
+                "deskflow_enabled": "no",
+                "deskflow_role": "off",
+                "mouse transfer": "off (Deskflow is not enabled)",
+                "peer hostname": "unknown",
+            },
+            [],
+        )
+
+        self.assertIn("mouse off", summary)
+        self.assertIn("receiver unknown", summary)
+        self.assertNotIn("receiver down", summary)
+
+    def test_panel_lines_use_visible_width_with_ansi_colors(self) -> None:
+        lines = _panel_lines("summary", [_green("receiver up"), _yellow("receiver unknown")])
+        visible_lengths = {len(_strip_ansi(line)) for line in lines}
+
+        self.assertEqual(len(visible_lengths), 1)
 
     def test_drop_panel_uses_clear_labels_and_queue_state(self) -> None:
         lines = _drop_panel_lines(
@@ -663,6 +965,32 @@ class TuiTests(unittest.TestCase):
             self.assertEqual(payload["receiver"]["host"], "198.51.100.70")
             self.assertEqual(payload["receiver_url"], "http://198.51.100.70:8765")
 
+    def test_sync_receiver_endpoint_formats_ipv6_receiver_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "auth_token": "token",
+                        "receiver_url": "http://[fd00::10]:8765",
+                        "receiver": {
+                            "host": "fd00::10",
+                            "port": 8765,
+                        },
+                    }
+                )
+            )
+            with patch.dict(os.environ, {ENV_CONFIG_PATH: str(config_path)}):
+                ok, detail = _sync_receiver_endpoint(
+                    "192.168.1.5:24800",
+                    "http://[fd00::70]:8765",
+                )
+            self.assertTrue(ok, detail)
+            self.assertIn("http://[fd00::70]:8765", detail)
+            payload = json.loads(config_path.read_text())
+            self.assertEqual(payload["receiver"]["host"], "fd00::70")
+            self.assertEqual(payload["receiver_url"], "http://[fd00::70]:8765")
+
     def test_sync_receiver_endpoint_blank_leaves_config_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "config.json"
@@ -725,6 +1053,13 @@ class TuiTests(unittest.TestCase):
         ok, detail = _start_local_receiver_now()
         self.assertTrue(ok)
         self.assertIn("already listening", detail)
+
+    @patch("unixdrop.tui.socket.create_connection")
+    def test_local_tcp_open_supports_ipv6_literals(self, create_connection_mock) -> None:
+        create_connection_mock.return_value.__enter__.return_value = object()
+
+        self.assertTrue(_local_tcp_open("::1", 8765))
+        create_connection_mock.assert_called_once_with(("::1", 8765), timeout=0.2)
 
     @patch("unixdrop.tui.subprocess.Popen")
     @patch("unixdrop.tui._local_tcp_open", side_effect=[False, True])

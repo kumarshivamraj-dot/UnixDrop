@@ -136,8 +136,8 @@ TUI keys:
 
 - On first interactive start, `deskbridge tui` opens a small startup setup prompt for the peer IP/host and Deskflow screen name. Once the peer receiver, role, and start script are saved, later starts skip the prompt and go straight to the dashboard.
 - `s`: quick setup (Mac server, Linux client, automatic discovery, two-way clipboard)
-- `q`: close only the dashboard; background services keep running
-- `x`: stop all UnixDrop, Deskflow, discovery, and receiver background processes
+- `q`: quit the dashboard and stop sharing; the saved setup is kept for the next start
+- `x`: stop all UnixDrop, Deskflow, discovery, and receiver background processes and disable Deskflow in the saved setup
 - `e`: enter/update Deskflow server endpoints; blank input uses LAN discovery only
 - `d`: start Deskflow using configured start script
 - `r`: reverse Deskflow role using the opposite configured start script

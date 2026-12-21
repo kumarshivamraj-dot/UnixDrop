@@ -80,6 +80,21 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(str(cfg.drop_dir).endswith("UnixDrop/Drop"))
         self.assertTrue(str(cfg.link_log_path).endswith("UnixDrop/Inbox/link-log.jsonl"))
 
+    def test_nested_receiver_ipv6_host_formats_valid_url(self) -> None:
+        config_path = self._write_temp_config(
+            {
+                "auth_token": "token",
+                "receiver": {
+                    "host": "fd00::70",
+                    "port": 8765,
+                },
+            }
+        )
+
+        cfg = load_config(config_path)
+
+        self.assertEqual(cfg.receiver_url, "http://[fd00::70]:8765")
+
     def test_missing_config_mentions_init_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.json"
