@@ -5,7 +5,7 @@
 # Extra goals
 
 1. Lower latency( sometimes extra words get printed and some times mouse jitters)
-2. cleaner tui
+2. cleaner tui [x]
 
 # Problem with the thinkpad
 

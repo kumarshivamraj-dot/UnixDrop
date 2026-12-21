@@ -25,6 +25,7 @@ from unixdrop.tui import (
     _deskflow_log_line_recent,
     _deskflow_runtime_check,
     _deskflow_tcp_listener_status,
+    _deskflow_tcp_established_status,
     _drop_panel_lines,
     _first_endpoint_host,
     _green,
@@ -56,6 +57,113 @@ from unixdrop.tui import (
 
 
 class TuiTests(unittest.TestCase):
+    def test_reconnect_key_restarts_configured_role(self) -> None:
+        status = {"deskflow_role": "client", "deskflow_enabled": "yes", "mouse transfer": "ready"}
+        with (
+            patch("unixdrop.tui._bootstrap_tui_config", return_value=(True, "ready")),
+            patch("unixdrop.tui._start_local_receiver_now", return_value=(True, "running")),
+            patch("unixdrop.tui.load_config", return_value=SimpleNamespace(deskflow_enabled=False)),
+            patch("unixdrop.tui._collect_tui_snapshot", return_value=([], status)),
+            patch("unixdrop.tui._render"),
+            patch("unixdrop.tui._read_key", side_effect=("c", "q")),
+            patch("unixdrop.tui._restart_deskflow_role_now", return_value=(True, "restarted")) as restart_mock,
+            patch("unixdrop.tui._stop_all_now", return_value=(True, "stopped")),
+            patch("unixdrop.tui.sys.stdin.isatty", return_value=False),
+        ):
+            self.assertEqual(run_tui(), 0)
+        restart_mock.assert_called_once_with("client")
+
+    def test_stalled_connection_is_retried_after_grace_period(self) -> None:
+        clock = [0.0]
+        status = {
+            "peer receiver reachable": "yes",
+            "deskflow_enabled": "yes",
+            "deskflow_role": "client",
+            "mouse transfer": "not ready",
+        }
+        keys = iter((None, "q"))
+
+        def next_key(_interval: float) -> str | None:
+            clock[0] += 12.0
+            return next(keys)
+
+        with (
+            patch("unixdrop.tui._bootstrap_tui_config", return_value=(True, "ready")),
+            patch("unixdrop.tui._start_local_receiver_now", return_value=(True, "running")),
+            patch("unixdrop.tui.load_config", return_value=SimpleNamespace(deskflow_enabled=True)),
+            patch("unixdrop.tui._start_deskflow_now", return_value=(True, "started")),
+            patch("unixdrop.tui._collect_tui_snapshot", return_value=([], status)),
+            patch("unixdrop.tui._render"),
+            patch("unixdrop.tui._read_key", side_effect=next_key),
+            patch("unixdrop.tui._restart_deskflow_role_now", return_value=(True, "restarted")) as restart_mock,
+            patch("unixdrop.tui._stop_all_now", return_value=(True, "stopped")),
+            patch("unixdrop.tui.time.monotonic", side_effect=lambda: clock[0]),
+            patch("unixdrop.tui.time.time", return_value=100.0),
+            patch("unixdrop.tui.sys.stdin.isatty", return_value=False),
+        ):
+            self.assertEqual(run_tui(), 0)
+        restart_mock.assert_called_once_with("client")
+
+    def test_local_wake_restarts_deskflow_even_when_socket_looks_connected(self) -> None:
+        clock = [0.0]
+        status = {
+            "peer receiver reachable": "no",
+            "deskflow_enabled": "yes",
+            "deskflow_role": "server",
+            "mouse transfer": "ready (established socket)",
+        }
+        keys = iter((None, None, "q"))
+
+        def next_key(_interval: float) -> str | None:
+            clock[0] += 12.0
+            return next(keys)
+
+        with (
+            patch("unixdrop.tui._bootstrap_tui_config", return_value=(True, "ready")),
+            patch("unixdrop.tui._start_local_receiver_now", return_value=(True, "running")),
+            patch("unixdrop.tui.load_config", return_value=SimpleNamespace(deskflow_enabled=True)),
+            patch("unixdrop.tui._start_deskflow_now", return_value=(True, "started")),
+            patch("unixdrop.tui._collect_tui_snapshot", return_value=([], status)),
+            patch("unixdrop.tui._render"),
+            patch("unixdrop.tui._read_key", side_effect=next_key),
+            patch("unixdrop.tui._restart_deskflow_role_now", return_value=(True, "restarted")) as restart_mock,
+            patch("unixdrop.tui._stop_all_now", return_value=(True, "stopped")),
+            patch("unixdrop.tui.time.monotonic", side_effect=lambda: clock[0]),
+            patch("unixdrop.tui.time.time", side_effect=(100.0, 100.0, 120.0, 121.0)),
+            patch("unixdrop.tui.sys.stdin.isatty", return_value=False),
+        ):
+            self.assertEqual(run_tui(), 0)
+        restart_mock.assert_called_once_with("server")
+
+    def test_client_shows_live_mouse_connection_when_http_health_is_down(self) -> None:
+        status = {
+            "mouse transfer": "ready (established)",
+            "deskflow_enabled": "yes",
+            "deskflow_role": "client",
+            "peer receiver reachable": "no (timed out)",
+            "peer receiver url": "http://Kumars-MacBook-Pro.local:8765",
+            "peer hostname": "unknown",
+        }
+        output = io.StringIO()
+        with patch("unixdrop.tui._terminal_size", return_value=(80, 24)), redirect_stdout(output):
+            _render("now", [(False, "Peer HTTP receiver reachable", "timed out")], status, [], 3, "ready")
+        screen = output.getvalue()
+        self.assertIn("MOUSE CONNECTED TO kumars-macbook-pro.local", screen)
+        self.assertIn("files offline", screen)
+        self.assertNotIn("NOT PAIRED", screen)
+        self.assertIn("FAIL Peer HTTP receiver reachable", screen)
+
+    @patch("unixdrop.tui.sys.platform", "linux")
+    @patch("unixdrop.tui._deskflow_tcp_status", return_value=(False, "lsof is unavailable"))
+    @patch("unixdrop.tui.subprocess.run")
+    def test_linux_checks_established_connection_with_ss_when_lsof_missing(self, run_mock, _status_mock) -> None:
+        run_mock.return_value = SimpleNamespace(
+            returncode=0,
+            stdout="ESTAB 0 0 192.168.1.51:53000 192.168.1.50:24800\n",
+        )
+        self.assertTrue(_deskflow_tcp_established_status(24800)[0])
+        run_mock.assert_called_once_with(["ss", "-Htn"], capture_output=True, text=True, check=False)
+
     def test_q_stops_background_services_and_keeps_saved_setup(self) -> None:
         with (
             patch("unixdrop.tui._bootstrap_tui_config", return_value=(True, "ready")),

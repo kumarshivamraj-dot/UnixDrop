@@ -37,6 +37,7 @@ class DeskflowSetupTests(unittest.TestCase):
         self.assertIn("trap cleanup_client_lock_runtime EXIT INT TERM", body)
         self.assertIn("pid_is_deskflow_runtime", body)
         self.assertIn("ps -p", body)
+        self.assertIn("pgrep -f 'deskflow-core.*client'", body)
         self.assertNotIn("exec /usr/bin/deskflow", body)
 
     def test_linux_autostart_routes_deskflow_logs_to_state_dir(self) -> None:
@@ -72,6 +73,9 @@ class DeskflowSetupTests(unittest.TestCase):
         self.assertIn("awk 'NR > 1 {print $1}'", body)
         self.assertNotIn("grep -Eiq 'deskflow|barrier|synergy'", body)
         self.assertIn("relativeMouseMoves = false", server_config)
+        self.assertIn("deskbridge-deskflow-server-", body)
+        self.assertIn("skipping duplicate start", body)
+        self.assertIn("export PYTHONPATH=", body)
 
 
 if __name__ == "__main__":

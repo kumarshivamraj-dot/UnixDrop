@@ -223,6 +223,22 @@ checkPeerFingerprints=false
     )
     body = f"""#!/usr/bin/env bash
 set -euo pipefail
+export PYTHONPATH={_quote(str(Path(__file__).resolve().parent.parent))}:"${{PYTHONPATH:-}}"
+lock_dir="${{TMPDIR:-/tmp}}/deskbridge-deskflow-server-{''.join(ch if ch.isalnum() or ch in '_.-' else '_' for ch in server_name)}.lock"
+if ! mkdir "${{lock_dir}}" >/dev/null 2>&1; then
+  existing_pid="$(cat "${{lock_dir}}/pid" 2>/dev/null || true)"
+  if [[ -n "${{existing_pid}}" ]] && kill -0 "${{existing_pid}}" >/dev/null 2>&1; then
+    existing_command="$(ps -p "${{existing_pid}}" -o command= 2>/dev/null || true)"
+    if [[ "${{existing_command}}" == *start-deskflow-server.sh* ]]; then
+      echo "Deskflow server launcher already running; skipping duplicate start."
+      exit 0
+    fi
+  fi
+  rm -rf "${{lock_dir}}"
+  mkdir "${{lock_dir}}" || exit 1
+fi
+printf '%s\n' "$$" > "${{lock_dir}}/pid"
+trap 'rm -rf "${{lock_dir}}"' EXIT INT TERM
 if command -v lsof >/dev/null 2>&1; then
   existing_listener="$(lsof -nP -iTCP:24800 -sTCP:LISTEN 2>/dev/null || true)"
   if [[ -n "${{existing_listener}}" ]]; then
@@ -236,7 +252,7 @@ if command -v lsof >/dev/null 2>&1; then
 fi
 {_quote(sys.executable)} -m unixdrop.discovery serve --name {_quote(server_name)} --service-port 24800 &
 discovery_pid=$!
-trap 'kill "${{discovery_pid}}" >/dev/null 2>&1 || true' EXIT INT TERM
+trap 'kill "${{discovery_pid}}" >/dev/null 2>&1 || true; rm -rf "${{lock_dir}}"' EXIT INT TERM
 {launch_command}
 deskflow_pid=$!
 wait "${{deskflow_pid}}"
@@ -273,6 +289,7 @@ def _client_script_body(
 
     return f"""#!/usr/bin/env bash
 set -euo pipefail
+export PYTHONPATH={_quote(str(Path(__file__).resolve().parent.parent))}:"${{PYTHONPATH:-}}"
 server_candidates_csv={_quote(server_ip)}
 if [[ -z "${{server_candidates_csv}}" ]]; then
   server_candidates_csv="$({_quote(sys.executable)} -m unixdrop.discovery discover --cache {_quote(config_dir / "discovered-server.json")} --timeout 4)" || {{
@@ -408,6 +425,10 @@ guard_single_client_instance_runtime() {{
 }}
 
 guard_single_client_instance_runtime
+if command -v pgrep >/dev/null 2>&1 && pgrep -f 'deskflow-core.*client' >/dev/null 2>&1; then
+  echo "Deskflow client core already running; skipping duplicate start."
+  exit 0
+fi
 selected_server="$(first_reachable_endpoint_runtime "${{server_candidates_csv}}" || true)"
 if [[ -z "${{selected_server}}" ]]; then
   echo "No Deskflow server is accepting TCP connections from: ${{server_candidates_csv}}" >&2

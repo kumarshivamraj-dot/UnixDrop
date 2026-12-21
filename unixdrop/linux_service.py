@@ -798,4 +798,4 @@ def main(*, start_deskflow: bool = True, start_clipboard_watcher: bool = True) -
 
 
 if __name__ == "__main__":
-    main()
+    main(start_deskflow=False)

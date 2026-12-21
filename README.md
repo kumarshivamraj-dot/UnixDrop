@@ -140,6 +140,7 @@ TUI keys:
 - `x`: stop all UnixDrop, Deskflow, discovery, and receiver background processes and disable Deskflow in the saved setup
 - `e`: enter/update Deskflow server endpoints; blank input uses LAN discovery only
 - `d`: start Deskflow using configured start script
+- `c`: force a Deskflow reconnect if input does not recover after wake
 - `r`: reverse Deskflow role using the opposite configured start script
 - `o`: open the local drop folder
 

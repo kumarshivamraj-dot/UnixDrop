@@ -589,7 +589,24 @@ def _deskflow_tcp_listener_status(port: int) -> tuple[bool, str]:
 
 
 def _deskflow_tcp_established_status(port: int) -> tuple[bool, str]:
-    return _deskflow_tcp_status(port, "ESTABLISHED")
+    result = _deskflow_tcp_status(port, "ESTABLISHED")
+    if result[0] or not sys.platform.startswith("linux") or not any(
+        phrase in result[1]
+        for phrase in ("lsof is unavailable", "lsof failed", "has no established Deskflow connection")
+    ):
+        return result
+    try:
+        output = subprocess.run(["ss", "-Htn"], capture_output=True, text=True, check=False)
+    except (FileNotFoundError, OSError):
+        return result
+    if output.returncode == 0 and any(
+        line.split()[0] == "ESTAB" and any(
+            endpoint.rsplit(":", 1)[-1] == str(port) for endpoint in line.split()[3:5]
+        )
+        for line in output.stdout.splitlines() if len(line.split()) >= 5
+    ):
+        return True, f"established TCP {port} connection verified with ss"
+    return False, f"TCP {port} has no established Deskflow connection"
 
 
 def _deskflow_runtime_check(status: dict[str, str]) -> tuple[bool, str, str] | None:
@@ -1527,8 +1544,12 @@ def _render(
     mouse_ready = status.get("mouse transfer", "").lower().startswith("ready")
     deskflow_on = status.get("deskflow_enabled", "no").lower().startswith("yes")
     paired = receiver_ready and peer_known and deskflow_on and mouse_ready
+    if not peer_known:
+        peer_name = urlparse(status.get("peer receiver url", "")).hostname or "peer device"
     if paired:
         headline = f"PAIRED WITH {peer_name}  |  mouse and files ready"
+    elif mouse_ready:
+        headline = f"MOUSE CONNECTED TO {peer_name}  |  files {'ready' if receiver_ready else 'offline'}"
     elif receiver_ready and peer_known:
         headline = f"CONNECTED TO {peer_name}  |  mouse {'not ready' if deskflow_on else 'off'}"
     else:
@@ -1567,11 +1588,11 @@ def _render(
         f"  Queue      {_drop_queue_summary(status.get('pending files in drop folder', 'unknown'))}",
         f"  Last sent  {status.get('last upload result', 'none')}",
     ])
-    footer = ["s Setup   e Endpoints   d Deskflow   r Reverse", "o Open drop   x Stop all   q Quit & stop sharing"]
+    footer = ["s Setup   e Endpoints   d Start   c Reconnect", "r Reverse   o Open drop   x Stop all   q Quit & stop"]
     body_rows = max(height - len(footer) - 2, 1)
     visible = [_truncate_middle(line, width) for line in lines[:body_rows]]
     if len(visible) > 1:
-        visible[1] = _green(visible[1]) if paired else _yellow(visible[1]) if receiver_ready else _red(visible[1])
+        visible[1] = _green(visible[1]) if paired else _yellow(visible[1]) if receiver_ready or mouse_ready else _red(visible[1])
     for index, line in enumerate(visible):
         if line.startswith("  FAIL"):
             visible[index] = _red(line)
@@ -1641,7 +1662,8 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
     setup_result: tuple[bool, str] | None = None
     last_refresh_wall = time.time()
     peer_was_reachable = False
-    recovery_due: float | None = None
+    recovery_due: float | None = time.monotonic() + 10.0
+    wake_recovery_required = False
     bootstrap_ok, bootstrap_detail = _bootstrap_tui_config()
     message = bootstrap_detail if bootstrap_ok else f"error: {bootstrap_detail}"
     _record_event(events, "info" if bootstrap_ok else "error", bootstrap_detail)
@@ -1671,6 +1693,7 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
             wall_now = time.time()
             if wall_now - last_refresh_wall > max(8.0, interval * 2):
                 recovery_due = time.monotonic() + 10.0
+                wake_recovery_required = True
                 _record_event(events, "info", "wake detected; checking peer connection")
                 receiver_ok, receiver_detail = _start_local_receiver_now()
                 if not receiver_ok:
@@ -1679,20 +1702,28 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             health, status = _collect_tui_snapshot(events)
             peer_reachable = status.get("peer receiver reachable", "").lower().startswith("yes")
-            if peer_was_reachable and not peer_reachable:
-                recovery_due = None
-            elif not peer_was_reachable and peer_reachable:
+            mouse_ready = status.get("mouse transfer", "").lower().startswith("ready")
+            if not peer_was_reachable and peer_reachable and not mouse_ready:
                 recovery_due = time.monotonic() + 10.0
             peer_was_reachable = peer_reachable
+            if mouse_ready and not wake_recovery_required:
+                recovery_due = None
+            elif recovery_due is None and status.get("deskflow_enabled", "").lower().startswith("yes"):
+                recovery_due = time.monotonic() + 10.0
             if recovery_due is not None and time.monotonic() >= recovery_due:
-                if _recovery_needed(status):
+                if _recovery_needed(status) or (
+                    wake_recovery_required
+                    and status.get("deskflow_enabled", "").lower().startswith("yes")
+                    and status.get("deskflow_role") in {"server", "client"}
+                ):
                     role = status["deskflow_role"]
                     recovered, detail = _restart_deskflow_role_now(role)
                     _record_event(events, "info" if recovered else "error", f"wake recovery: {detail}")
                     message = f"reconnecting {role}" if recovered else f"recovery failed: {detail}"
-                    recovery_due = time.monotonic() + 60.0
-                elif peer_reachable:
-                    recovery_due = None
+                    recovery_due = time.monotonic() + 30.0
+                    wake_recovery_required = False
+                else:
+                    recovery_due = time.monotonic() + 10.0
             latency_ms = _parse_latency_ms(status.get("peer receiver latency", "unknown"))
             if latency_ms is not None:
                 latency_samples.append(latency_ms)
@@ -1762,6 +1793,15 @@ def run_tui(interval_seconds: float = 3.0, once: bool = False) -> int:
                 return 0 if ok else 1
             if key.lower() == "d":
                 ok, detail = _start_deskflow_now()
+                message = detail if ok else f"error: {detail}"
+                _record_event(events, "info" if ok else "error", detail)
+                continue
+            if key.lower() == "c":
+                role = status.get("deskflow_role", "off")
+                if role in {"server", "client"}:
+                    ok, detail = _restart_deskflow_role_now(role)
+                else:
+                    ok, detail = False, "configure Deskflow before reconnecting"
                 message = detail if ok else f"error: {detail}"
                 _record_event(events, "info" if ok else "error", detail)
                 continue
